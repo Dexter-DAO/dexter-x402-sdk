@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.2.0] - 2026-12-01
+
+### Added
+
+- `@dexterai/x402/wire`: the x402 wire format on its own, for callers that build and sign the payment
+  transaction themselves (such as `@dexterai/account/commerce`). It imports no wallet, adapter, Tab or
+  `@dexterai/vault` code; `npm run verify:wire:package` checks the built files.
+  - `parsePaymentRequired(response | { headers, body })` reads the v2 `PAYMENT-REQUIRED` header or the
+    v1 JSON body into normalized options (CAIP-2 network, amount, asset, payTo, extra with `feePayer`
+    and `features`), keeping each seller entry as `raw`. Options on unknown networks are dropped.
+  - `encodePaymentPayload({ x402Version, accepted, payload: { transaction }, resource?, extensions? })`
+    returns the `PAYMENT-SIGNATURE` (v2) or `X-PAYMENT` (v1) header for an exact Solana payment, in the
+    same format the client sends. Other schemes and networks throw `X402WireError`; there is no fallback.
+  - `decodePaymentResponse(headers)` reads `PAYMENT-RESPONSE` or `X-PAYMENT-RESPONSE`.
+  - The `SettlementProbe` type.
+
+### Changed
+
+- `@dexterai/vault` is now an optional peer dependency. Only the Tab and batch-settlement entries use it;
+  installing the package no longer installs Vault.
+
 ## [6.1.0] - 2026-10-30
 
 ### Added

@@ -3,6 +3,7 @@ import { defineConfig } from 'tsup';
 export default defineConfig({
   entry: {
     'seller/index': 'src/seller/index.ts',
+    'wire/index': 'src/wire/index.ts',
     'client/index': 'src/client/index.ts',
     'server/index': 'src/server/index.ts',
     'mcp/index': 'src/mcp/index.ts',
