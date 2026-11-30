@@ -49,8 +49,50 @@ describe('parsePaymentRequired', () => {
   it('accepts plain headers and a string body', async () => {
     const fromHeaders = await parsePaymentRequired({ headers: { 'payment-required': b64(v2Challenge) } });
     expect(fromHeaders?.x402Version).toBe(2);
-    const fromBody = await parsePaymentRequired({ body: JSON.stringify({ x402Version: 1, accepts: [{ network: 'solana', maxAmountRequired: '1', asset: USDC, payTo: 'S' }] }) });
+    const fromBody = await parsePaymentRequired({ body: JSON.stringify({ x402Version: 1, accepts: [{ scheme: 'exact', network: 'solana', maxAmountRequired: '1', asset: USDC, payTo: 'S' }] }) });
     expect(fromBody?.accepts[0].scheme).toBe('exact');
+  });
+
+  it('drops malformed options instead of half-parsing them', async () => {
+    const good = { ...v2Accept };
+    const bad = [
+      { ...v2Accept, amount: '0' },
+      { ...v2Accept, amount: '000' },
+      { ...v2Accept, amount: '-5' },
+      { ...v2Accept, amount: '1.5' },
+      { ...v2Accept, amount: '1e6' },
+      { ...v2Accept, amount: ' 100' },
+      { ...v2Accept, amount: '' },
+      { ...v2Accept, amount: 10000 },
+      { ...v2Accept, amount: undefined, maxAmountRequired: undefined },
+      { ...v2Accept, amount: '0', maxAmountRequired: '2500' },
+      { ...v2Accept, scheme: '' },
+      { ...v2Accept, scheme: undefined },
+      { ...v2Accept, scheme: '  ' },
+      { ...v2Accept, payTo: '' },
+      { ...v2Accept, payTo: { address: 'Seller111' } },
+      { ...v2Accept, asset: '' },
+      { ...v2Accept, asset: undefined },
+      { ...v2Accept, network: '' },
+    ];
+    const header = b64({ ...v2Challenge, accepts: [...bad, good] });
+    const parsed = await parsePaymentRequired({ headers: { 'payment-required': header } });
+    expect(parsed?.accepts).toHaveLength(1);
+    expect(parsed?.accepts[0].raw).toEqual(good);
+
+    const v1 = await parsePaymentRequired({ body: { x402Version: 1, accepts: [
+      { scheme: 'exact', network: 'solana', maxAmountRequired: '0', asset: USDC, payTo: 'S1' },
+      { network: 'solana', maxAmountRequired: '2500', asset: USDC, payTo: 'S1' },
+      { scheme: 'exact', network: 'solana', maxAmountRequired: '2500', asset: USDC, payTo: 'S1' },
+    ] } });
+    expect(v1?.accepts.map((a) => a.amount)).toEqual(['2500']);
+    expect(v1?.accepts[0].scheme).toBe('exact');
+  });
+
+  it('returns a challenge with no options when every option is malformed', async () => {
+    const parsed = await parsePaymentRequired({ headers: { 'payment-required': b64({ ...v2Challenge, accepts: [{ ...v2Accept, amount: '0' }] }) } });
+    expect(parsed?.x402Version).toBe(2);
+    expect(parsed?.accepts).toEqual([]);
   });
 
   it('returns null when there is no challenge', async () => {
