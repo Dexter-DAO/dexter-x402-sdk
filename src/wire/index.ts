@@ -69,6 +69,11 @@ export interface WirePaymentRequired {
    * `solanaNetworks` the caller passes). An option on an unknown network, with an empty
    * scheme, payTo or asset, or with an amount that is not digits above zero goes to
    * `rejected` with its reason, never half-parsed. May be empty.
+   *
+   * Mainnet and devnet are both known here, so one challenge can yield options
+   * on several networks. The caller picks only options on its own network.
+   * Strings are kept as written: an address with stray spaces stays here and
+   * fails where it is decoded, so callers must refuse such an option, not throw.
    */
   accepts: WireAccept[];
   /** Every option left out of `accepts`, with the reason. Empty when all were usable. */
