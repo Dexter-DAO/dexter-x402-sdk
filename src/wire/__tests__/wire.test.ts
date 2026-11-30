@@ -79,6 +79,14 @@ describe('parsePaymentRequired', () => {
     const parsed = await parsePaymentRequired({ headers: { 'payment-required': header } });
     expect(parsed?.accepts).toHaveLength(1);
     expect(parsed?.accepts[0].raw).toEqual(good);
+    expect(parsed?.rejected.map((r) => r.reason)).toEqual([
+      ...Array(10).fill('invalid_amount'),
+      'missing_scheme', 'missing_scheme', 'missing_scheme',
+      'missing_pay_to', 'missing_pay_to',
+      'missing_asset', 'missing_asset',
+      'unknown_network',
+    ]);
+    expect(parsed?.rejected[0]).toEqual({ index: 0, reason: 'invalid_amount', network: SOLANA });
 
     const v1 = await parsePaymentRequired({ body: { x402Version: 1, accepts: [
       { scheme: 'exact', network: 'solana', maxAmountRequired: '0', asset: USDC, payTo: 'S1' },
@@ -93,6 +101,32 @@ describe('parsePaymentRequired', () => {
     const parsed = await parsePaymentRequired({ headers: { 'payment-required': b64({ ...v2Challenge, accepts: [{ ...v2Accept, amount: '0' }] }) } });
     expect(parsed?.x402Version).toBe(2);
     expect(parsed?.accepts).toEqual([]);
+  });
+
+  it('knows Solana devnet in CAIP-2 and v1 bare form', async () => {
+    const DEVNET = 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1';
+    const v2 = await parsePaymentRequired({ headers: { 'payment-required': b64({ ...v2Challenge, accepts: [{ ...v2Accept, network: DEVNET }] }) } });
+    expect(v2?.accepts[0]).toMatchObject({ network: DEVNET, advertisedNetwork: DEVNET, family: 'svm' });
+    expect(v2?.rejected).toEqual([]);
+    const v1 = await parsePaymentRequired({ body: { x402Version: 1, accepts: [{ scheme: 'exact', network: 'solana-devnet', maxAmountRequired: '7000', asset: USDC, payTo: 'S1' }] } });
+    expect(v1?.accepts[0]).toMatchObject({ network: DEVNET, advertisedNetwork: 'solana-devnet', family: 'svm' });
+    const encoded = encodePaymentPayload({ x402Version: 1, accepted: v1!.accepts[0], payload: { transaction: 'AQID' } });
+    expect(unb64(encoded.value).network).toBe('solana-devnet');
+  });
+
+  it('accepts a local validator network only when the caller names it, and reports it otherwise', async () => {
+    const LOCAL = 'solana:9fBPsqgZhL1yhCRjVqzZCFMDhG2vsyMB';
+    const header = b64({ ...v2Challenge, accepts: [{ ...v2Accept, network: LOCAL }] });
+    const unnamed = await parsePaymentRequired({ headers: { 'payment-required': header } });
+    expect(unnamed?.accepts).toEqual([]);
+    expect(unnamed?.rejected).toEqual([{ index: 0, reason: 'unknown_network', network: LOCAL }]);
+    const named = await parsePaymentRequired({ headers: { 'payment-required': header } }, { solanaNetworks: [LOCAL] });
+    expect(named?.accepts[0]).toMatchObject({ network: LOCAL, family: 'svm', amount: '10000' });
+    expect(named?.rejected).toEqual([]);
+    await expect(parsePaymentRequired({ headers: { 'payment-required': header } }, { solanaNetworks: ['solana:local'] }))
+      .rejects.toMatchObject({ name: 'X402WireError', code: 'invalid_options' });
+    const lower = await parsePaymentRequired({ headers: { 'payment-required': b64({ ...v2Challenge, accepts: [{ ...v2Accept, network: LOCAL.toLowerCase() }] }) } }, { solanaNetworks: [LOCAL] });
+    expect(lower?.rejected[0].reason).toBe('unknown_network');
   });
 
   it('returns null when there is no challenge', async () => {
