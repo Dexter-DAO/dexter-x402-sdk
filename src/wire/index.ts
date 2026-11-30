@@ -36,7 +36,11 @@ export interface WireAccept {
 
 export interface WirePaymentRequired {
   x402Version: 1 | 2;
-  /** Options on networks this package knows. Unknown networks are dropped, never half-parsed. */
+  /**
+   * Whole options on networks this package knows. An option on an unknown network, with an
+   * empty scheme, payTo or asset, or with an amount that is not digits above zero is dropped,
+   * never half-parsed. May be empty when the seller offered nothing usable.
+   */
   accepts: WireAccept[];
   /** v2 `resource` object or v1 per-option `resource` string, as the seller sent it. */
   resource?: unknown;
@@ -98,21 +102,43 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+/** A non-empty string after trimming, or undefined. Objects and numbers are never coerced. */
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value : undefined;
+}
+
+/** A decimal string of digits above zero, or undefined. */
+function positiveAtomic(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !/^[0-9]+$/.test(value)) return undefined;
+  return BigInt(value) > 0n ? value : undefined;
+}
+
+/**
+ * Keep only options that are whole: a known network, a non-empty scheme, payTo
+ * and asset, and an atomic amount of digits above zero. Anything else is
+ * dropped, never half-parsed or filled with a default. v2 `amount` wins; v1
+ * `maxAmountRequired` is read only when `amount` is absent.
+ */
 function toAccepts(entries: unknown[]): WireAccept[] {
   const out: WireAccept[] = [];
   for (const entry of entries) {
     if (!isRecord(entry)) continue;
-    const advertised = String(entry.network ?? '');
-    const ref = toNetworkRef(advertised);
-    if (!ref) continue;
+    const advertised = nonEmpty(entry.network);
+    const ref = advertised ? toNetworkRef(advertised) : undefined;
+    if (!advertised || !ref) continue;
+    const scheme = nonEmpty(entry.scheme);
+    const asset = nonEmpty(entry.asset);
+    const payTo = nonEmpty(entry.payTo);
+    const amount = positiveAtomic(entry.amount !== undefined ? entry.amount : entry.maxAmountRequired);
+    if (!scheme || !asset || !payTo || !amount) continue;
     out.push({
-      scheme: String(entry.scheme ?? 'exact'),
+      scheme,
       network: ref.caip2,
       advertisedNetwork: advertised,
       family: ref.family,
-      amount: String(entry.amount ?? entry.maxAmountRequired ?? '0'),
-      asset: String(entry.asset ?? ''),
-      payTo: String(entry.payTo ?? ''),
+      amount,
+      asset,
+      payTo,
       maxTimeoutSeconds: typeof entry.maxTimeoutSeconds === 'number' ? entry.maxTimeoutSeconds : undefined,
       extra: isRecord(entry.extra) ? entry.extra : undefined,
       raw: entry,
