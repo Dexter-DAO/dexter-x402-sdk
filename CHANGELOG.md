@@ -25,6 +25,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `@x402/core`, `@x402/evm` and `@x402/extensions` move from 2.26.0 to 2.32.0 (test-only `@x402/mcp` too).
+  Upstream's Solana exact verifier accepts transaction versions 0 and 1 since 2.30.0.
 - `@dexterai/vault` is now an optional peer dependency. Only the Tab and batch-settlement entries use it;
   installing the package no longer installs Vault.
 
