@@ -17,7 +17,7 @@ The adapters accept ordinary `tools/call` parameters and return complete tool re
 
 Other payment schemes need an explicit `McpPaymentProcessor` with a stable authorization identity and tested settlement behavior. Tabs, channel payments, upfront payments and escrow require their own lifecycle integration. The wrapper rejects task handles as completed delivery. MCP Tasks support belongs in the application that runs and stores the work.
 
-The maintained conformance tests exercise the published `@x402/mcp` 2.26.0 client over an MCP SDK in-memory transport. A second independently written peer tests complete result preservation. Those tests stub payment verification and settlement; deployment still needs a funded test for each advertised network and scheme.
+The maintained conformance tests exercise the published `@x402/mcp` 2.32.0 client over an MCP SDK in-memory transport. A second independently written peer tests complete result preservation. Those tests stub payment verification and settlement; deployment still needs a funded test for each advertised network and scheme.
 
 ## Seller
 
