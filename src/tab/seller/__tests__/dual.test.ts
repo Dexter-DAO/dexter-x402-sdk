@@ -104,6 +104,17 @@ function fakeReqResEmitter(header: string) {
 }
 
 const bills = (world: SellerWorld) => world.fake.sent.filter((s) => s.purpose === 'bill-tab');
+const finalBills = (world: SellerWorld) => world.fake.sent.filter((s) => s.purpose === 'final-bill');
+
+/** The buyer's close request (x-tab-close: final-bill with its last voucher). */
+async function closeRequest(world: SellerWorld, middleware: ReturnType<typeof dualMw>, cumulative: bigint, sequence: number) {
+  const { req, res } = fakeReqResEmitter(await world.header(cumulative, sequence));
+  req.headers['x-tab-close'] = 'final-bill';
+  const next = vi.fn();
+  await middleware(req, res, next);
+  expect(next).not.toHaveBeenCalled();
+  return res;
+}
 
 /** Construct the dual middleware through the PUBLIC API, optionally with lockCadence. */
 function dualMw(world: SellerWorld, lockCadence?: { thresholdAtomic?: string; onClose?: boolean }) {
@@ -333,7 +344,7 @@ describe('tabOrExactMiddleware', () => {
 });
 
 describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)', () => {
-  it('DISARM PIN: lockCadence { onClose: false } through the PUBLIC dual API → ZERO bills on close', async () => {
+  it('DISARM PIN: lockCadence { onClose: false } through the PUBLIC dual API → the close request is declined, no final bill', async () => {
     const world = sellerWorld();
 
     // The disarm: turn OFF the close-time bill on the tab rail via the
@@ -349,7 +360,7 @@ describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)'
     expect(next).toHaveBeenCalledTimes(1); // tab rail accepted the voucher
 
     // Deliver 0.03 — BELOW the default $0.10 threshold, so the threshold cadence
-    // stays silent and the CLOSE path is the only thing that could fire a lock.
+    // stays silent; only the Tab close could bill.
     const tab = requireTab(req);
     const meter = openSse(res, { tab, perUnit: '0.01' });
     await meter.charge(); meter.send('a');
@@ -362,11 +373,16 @@ describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)'
     await flushMicrotasks();
 
     await settle();
-    const lockCalls = bills(world);
-    expect(lockCalls).toHaveLength(0); // disarmed: no on-chain bill sent
+    expect(bills(world)).toHaveLength(0); // a response ending never bills
+    const closed = await closeRequest(world, middleware, BigInt(signedAtomic), 1);
+    await settle();
+    expect(closed.statusCode).toBe(409);
+    expect(closed.body.error).toBe('final_bill_declined');
+    expect(finalBills(world)).toHaveLength(0); // disarmed: no final bill when the Tab is closed
+    expect(world.fake.tabs.get(world.tab)!.isOpen).toBe(true);
   });
 
-  it('DEFAULT PRESERVED: lockCadence omitted → close-path bill DOES fire (armed by default)', async () => {
+  it('DEFAULT PRESERVED: lockCadence omitted → the final bill fires when the Tab is closed (armed by default)', async () => {
     const world = sellerWorld();
 
     const middleware = dualMw(world); // no lockCadence → defaults: threshold $0.10, onClose true
@@ -377,7 +393,7 @@ describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)'
     await middleware(req, res, next);
     expect(next).toHaveBeenCalledTimes(1);
 
-    // Deliver 0.03 (< $0.10 threshold) so ONLY the close path fires → exactly one lock.
+    // Deliver 0.03 (< $0.10 threshold) so ONLY the Tab close bills.
     const tab = requireTab(req);
     const meter = openSse(res, { tab, perUnit: '0.01' });
     await meter.charge(); meter.send('a');
@@ -390,9 +406,13 @@ describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)'
     await flushMicrotasks();
 
     await settle();
-    const lockCalls = bills(world);
-    expect(lockCalls).toHaveLength(1); // armed default preserved: exactly one close-path lock
+    expect(bills(world)).toHaveLength(0); // onClose means the Tab closing, not a response closing
+    const closed = await closeRequest(world, middleware, BigInt(signedAtomic), 1);
+    await settle();
+    expect(closed.statusCode).toBe(200);
+    expect(finalBills(world)).toHaveLength(1); // armed default: exactly one final bill
     expect(world.fake.tabs.get(world.tab)!.frontier.price).toBe(BigInt(signedAtomic));
+    expect(world.fake.tabs.get(world.tab)!.finalBilled).toBe(true);
   });
 
   it('THRESHOLD FORWARD: a custom thresholdAtomic fires the cadence at the custom value, not $0.10', async () => {
@@ -425,7 +445,7 @@ describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)'
     expect(world.fake.tabs.get(world.tab)!.frontier.price).toBe(BigInt(signedAtomic)); // bills the stored signed voucher
   });
 
-  it('PER-FIELD DEFAULT: lockCadence { thresholdAtomic } with onClose OMITTED stays ARMED on close (?? true)', async () => {
+  it('PER-FIELD DEFAULT: lockCadence { thresholdAtomic } with onClose OMITTED stays ARMED for the Tab close (?? true)', async () => {
     const world = sellerWorld();
 
     // Partial cadence: supply ONLY thresholdAtomic. onClose is omitted, so the
@@ -441,7 +461,7 @@ describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)'
     expect(next).toHaveBeenCalledTimes(1);
 
     // Deliver 0.03 — below the custom 0.20 threshold, so the threshold cadence
-    // stays silent; close is the only path that can fire a lock.
+    // stays silent; only the Tab close can bill.
     const tab = requireTab(req);
     const meter = openSse(res, { tab, perUnit: '0.01' });
     await meter.charge(); meter.send('a');
@@ -454,8 +474,11 @@ describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)'
     await flushMicrotasks();
 
     await settle();
-    const lockCalls = bills(world);
-    expect(lockCalls).toHaveLength(1); // onClose defaulted true → exactly one close-path lock
+    expect(bills(world)).toHaveLength(0);
+    const closed = await closeRequest(world, middleware, BigInt(signedAtomic), 1);
+    await settle();
+    expect(closed.statusCode).toBe(200);
+    expect(finalBills(world)).toHaveLength(1); // onClose defaulted true → exactly one final bill
     expect(world.fake.tabs.get(world.tab)!.frontier.price).toBe(BigInt(signedAtomic));
   });
 });

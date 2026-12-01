@@ -109,7 +109,7 @@ function entry(cumulative: string): ChannelLedgerEntry {
         notAfter: 0,
         reference: 'ab'.repeat(32),
       },
-      voucherKey: Uint8Array.from({ length: 32 }, (_, i) => i),
+      voucherKey: tabId(0x7),
       signature: Uint8Array.from({ length: 64 }, (_, i) => 255 - (i % 256)),
     },
     deliveredCumulativeAtomic: cumulative,
@@ -141,10 +141,8 @@ describe('RedisChannelLedger', () => {
     const got = await ledger.get(CHANNEL);
     expect(got).not.toBeNull();
     expect(got!.lastVoucher!.payload.cumulativeAmount).toBe('150000');
-    expect(got!.lastVoucher!.voucherKey).toBeInstanceOf(Uint8Array);
-    expect(Array.from(got!.lastVoucher!.voucherKey)).toEqual(
-      Array.from(Uint8Array.from({ length: 32 }, (_, i) => i)),
-    );
+    expect(got!.lastVoucher!.voucherKey).toBe(tabId(0x7));
+    expect(got!.lastVoucher!.signature).toBeInstanceOf(Uint8Array);
     expect(got!.deliveredCumulativeAtomic).toBe('150000');
   });
 

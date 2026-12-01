@@ -9,6 +9,7 @@ import { tabMiddleware, type TabMiddlewareConfig } from '../middleware';
 import { InMemoryChannelLedger, type ChannelLedger } from '../channel-ledger';
 import { voucherToHeader } from '../../tab';
 import type { SignedVoucher } from '../../types';
+import { fromKitVoucher } from '../../account-tabs';
 import {
   createFakeKit,
   fakeSigner,
@@ -31,8 +32,10 @@ export interface SellerWorld {
   middleware(overrides?: Partial<TabMiddlewareConfig> & { ledger?: ChannelLedger }): ReturnType<typeof tabMiddleware>;
 }
 
-export function sellerWorld(options: { frontier?: { price: bigint; sequenceNumber: number }; cap?: bigint } = {}): SellerWorld {
-  const fake = createFakeKit();
+export function sellerWorld(
+  options: { frontier?: { price: bigint; sequenceNumber: number }; cap?: bigint; tail?: bigint; kit?: Parameters<typeof createFakeKit>[0] } = {},
+): SellerWorld {
+  const fake = createFakeKit(options.kit);
   fake.install();
   const seller = randomAddress();
   const offer = fake.addOffer(seller);
@@ -42,17 +45,18 @@ export function sellerWorld(options: { frontier?: { price: bigint; sequenceNumbe
   const tab = fake.addTab({
     seller,
     offer,
-    voucherKey: buyer.publicKey,
+    voucherKey: buyer.address,
     ...(options.cap !== undefined ? { cap: options.cap } : {}),
+    ...(options.tail !== undefined ? { tail: options.tail } : {}),
     ...(options.frontier ? { frontier: options.frontier } : {}),
   });
   const sign = async (cumulative: bigint | number, sequence: number, onTab = tab) =>
-    fake.kit.signTabVoucher({
-      tab: await fake.kit.readTab({}, onTab),
+    fromKitVoucher(await fake.kit.signTabVoucher({
+      tab: (await fake.kit.readTab({}, onTab))!,
       signer: buyer,
       cumulativeAmount: BigInt(cumulative),
-      sequenceNumber: sequence,
-    });
+      sequenceNumber: BigInt(sequence),
+    }));
   return {
     fake,
     seller,
@@ -74,8 +78,8 @@ export function sellerWorld(options: { frontier?: { price: bigint; sequenceNumbe
         perUnit: '0.01',
         network: 'solana:mainnet',
         ledger: new InMemoryChannelLedger(),
-        // Most tests do not exercise billing; billing tests override this.
-        lockCadence: { thresholdAtomic: '999999999999', onClose: false },
+        // Most tests do not exercise the threshold; billing tests override this.
+        lockCadence: { thresholdAtomic: '999999999999' },
         ...overrides,
       }),
   };

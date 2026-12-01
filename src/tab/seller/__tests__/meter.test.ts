@@ -44,10 +44,10 @@ async function makeStubTab(
   return {
     channelId,
     network: 'solana:mainnet',
-    voucherKey: new Uint8Array(32),
+    voucherKey: tabId(0x9),
     sessionPublicKey: new Uint8Array(32),
     voucherKeyStatus: 'live',
-    lastBillableAt: null,
+    billableUntil: 4_000_000_000,
     cumulative: () => signedCumulativeHuman,
     deliveredCumulative: () => atomicToHuman(deliveredBaselineAtomic),
     charge: async () => { throw new Error('tab.charge stub'); },
@@ -148,10 +148,10 @@ describe('openSse delivered-ledger budget — no channel-reuse leak', () => {
       const tab: SellerTab = {
         channelId,
         network: 'solana:mainnet',
-        voucherKey: new Uint8Array(32),
+        voucherKey: tabId(0x9),
         sessionPublicKey: new Uint8Array(32),
         voucherKeyStatus: 'live',
-        lastBillableAt: null,
+        billableUntil: 4_000_000_000,
         cumulative: () => '0.10',
         deliveredCumulative: () => '0',
         charge: async () => { throw new Error('unused'); },
@@ -186,10 +186,10 @@ describe('openSse delivered-ledger budget — no channel-reuse leak', () => {
     const tab: SellerTab = {
       channelId,
       network: 'solana:mainnet',
-      voucherKey: new Uint8Array(32),
+      voucherKey: tabId(0x9),
       sessionPublicKey: new Uint8Array(32),
       voucherKeyStatus: 'live',
-      lastBillableAt: null,
+      billableUntil: 4_000_000_000,
       cumulative: () => '0.10',
       deliveredCumulative: () => '0',
       charge: async () => { throw new Error('unused'); },
@@ -222,10 +222,10 @@ describe('openSse delivered-ledger budget — no channel-reuse leak', () => {
     const tab: SellerTab = {
       channelId,
       network: 'solana:mainnet',
-      voucherKey: new Uint8Array(32),
+      voucherKey: tabId(0x9),
       sessionPublicKey: new Uint8Array(32),
       voucherKeyStatus: 'live',
-      lastBillableAt: null,
+      billableUntil: 4_000_000_000,
       cumulative: () => '0.01',
       deliveredCumulative: () => '0',
       charge: async () => { throw new Error('unused'); },
@@ -255,9 +255,9 @@ describe('SellerTabImpl delivered hooks', () => {
       {
         channelId,
         network: 'solana:mainnet',
-        voucherKey: new Uint8Array(32).fill(9),
+        voucherKey: tabId(0x9),
         voucherKeyStatus: 'live',
-        lastBillableAt: null,
+        billableUntil: 4_000_000_000,
         cumulativeAtomic: BigInt(humanToAtomic('0.20')),       // signed cumulative
         deliveredBaselineAtomic: BigInt(humanToAtomic('0.05')), // delivered baseline
       },
@@ -271,15 +271,15 @@ describe('SellerTabImpl delivered hooks', () => {
     void ledger;
   });
 
-  it('keeps sessionPublicKey as a deprecated alias returning the voucher key bytes', () => {
-    const key = new Uint8Array(32).fill(9);
+  it('keeps sessionPublicKey as a deprecated alias returning the voucher key\'s bytes', () => {
+    const key = tabId(0x9);
     const tab = new SellerTabImpl(
       {
         channelId,
         network: 'solana:mainnet',
         voucherKey: key,
         voucherKeyStatus: 'live',
-        lastBillableAt: null,
+        billableUntil: 4_000_000_000,
         cumulativeAtomic: 1n,
         deliveredBaselineAtomic: 0n,
       },
@@ -287,6 +287,7 @@ describe('SellerTabImpl delivered hooks', () => {
       async () => undefined,
     );
     expect(tab.voucherKey).toBe(key);
-    expect(tab.sessionPublicKey).toBe(tab.voucherKey);
+    // The deprecated alias returns the voucher key's 32 public-key bytes.
+    expect(Array.from(tab.sessionPublicKey)).toEqual(Array.from(new Uint8Array(32).fill(9)));
   });
 });

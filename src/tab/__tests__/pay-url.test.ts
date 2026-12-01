@@ -9,7 +9,7 @@ import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { payUrlWithTab } from '../pay-url';
 import { openTab } from '../tab';
 import type { Tab } from '../types';
-import { createFakeKit, fakeSigner, randomAddress, uninstallFakeKit, type FakeKit } from './fake-account-tabs';
+import { createFakeKit, fakeNumbers, fakeSigner, randomAddress, uninstallFakeKit, type FakeKit } from './fake-account-tabs';
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -59,7 +59,7 @@ beforeEach(() => {
   account = { principal: randomAddress(), operator: randomAddress(), mandate: randomAddress(), operatorKey: fakeSigner() };
 });
 
-const buyer = () => ({ account, rpc: {}, send: fake.send });
+const buyer = () => ({ account, rpc: {}, send: fake.send, numbers: fakeNumbers() });
 
 /** Build an open tab for the tab-reuse test. */
 async function buildOpenTab(): Promise<Tab> {
@@ -134,7 +134,7 @@ describe('payUrlWithTab', () => {
       sequenceNumber: 1,
       quantities: ['10000'],
     });
-    expect(decoded.voucherKey).toBe(Buffer.from(account.operatorKey.publicKey).toString('hex'));
+    expect(decoded.voucherKey).toBe(account.operatorKey.address);
     expect(decoded.reservationReceipt).toBeUndefined();
     // One commit landed through the buyer's sender; no facilitator was called.
     expect(fake.sent).toEqual([{ purpose: 'open-tab', kinds: ['open'] }]);

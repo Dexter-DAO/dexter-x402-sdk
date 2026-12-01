@@ -18,7 +18,8 @@
  * const tab = await openTab({
  *   account: { principal, operator, mandate, operatorKey },
  *   rpc,                       // a @solana/kit RPC
- *   send,                      // lands a prepared transaction, returns its signature
+ *   numbers,                   // a durable order-number store (never in-memory)
+ *   // send defaults to the kit's createTabSender({ rpc, feePayer })
  *   network: 'solana:mainnet',
  *   seller: 'DhP2eR7XGwsCFUxiYxkLBpzkmuyU1Cn9CGUVNkpBu1g7',
  *   offer: sellerOfferAddress, // from the seller's 402

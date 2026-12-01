@@ -36,19 +36,20 @@ export interface SellerTab {
   /** The Tab's address (base58). */
   readonly channelId: string;
   readonly network: TabNetworkId;
-  /** The key that signs this Tab's vouchers (the buyer operator's key). */
-  readonly voucherKey: Uint8Array;
-  /** @deprecated Use `voucherKey`; returns the same bytes. */
+  /** The key that signs this Tab's vouchers (the buyer operator's key), as an address (base58). */
+  readonly voucherKey: string;
+  /** @deprecated Use `voucherKey`. The voucher key's 32 public-key bytes. */
   readonly sessionPublicKey: Uint8Array;
   /**
    * Whether `voucherKey` can still be billed against, as read from chain for
    * this request. `stopping` means the buyer's owner stopped the key: the
    * middleware has already billed this voucher, and vouchers stop being
-   * billable at `lastBillableAt`.
+   * billable at `billableUntil`. Until lane 6's stopping work lands the kit
+   * never reports `stopping`: a stop takes effect at once.
    */
   readonly voucherKeyStatus: VoucherKeyStatus;
-  /** Unix seconds: the last moment a voucher held on this Tab can be billed; null while the key is live. */
-  readonly lastBillableAt: number | null;
+  /** Unix seconds: the last second a voucher held on this Tab can be billed (the Tab's expiry at the latest). */
+  readonly billableUntil: number;
   /** Cumulative human amount already accepted via vouchers. */
   cumulative(): HumanAmount;
   /**
@@ -117,19 +118,36 @@ export interface TabMiddlewareOptions {
    */
   maxPerVoucherAtomic?: AtomicAmount;
   /**
-   * The seller's billing dial. The middleware bills the latest stored voucher
-   * on chain (`bill_tally`, signed by `billingKey`) when the delivered amount
-   * not yet billed reaches `thresholdAtomic`, and again when each response
-   * ends if `onClose` is on. Billing is best-effort and never blocks or fails
-   * a response: a missed bill only widens what the seller has delivered but
-   * not yet billed, and the next delivery retries. A bill whose reply was lost
-   * is settled by reading the chain (`readTabBill`), never sent twice blind.
+   * The seller's billing dial.
    *
-   * The Tab-ending final bill is separate: it is sent when the buyer asks for
-   * it (`x-tab-close`). Defaults: `{ thresholdAtomic: humanToAtomic('0.10'),
-   * onClose: true }`.
+   * - `thresholdAtomic`: bill the latest stored voucher on chain
+   *   (`bill_tally`, signed by `billingKey`) when the delivered amount not yet
+   *   billed reaches it. Best-effort and detached: a failed bill never blocks
+   *   or fails a response, and the next delivery retries. A bill whose reply
+   *   was lost is settled by reading the chain (`readTabBill`), never sent
+   *   twice blind.
+   * - `onClose`: when the Tab is closed (the buyer's `x-tab-close` request),
+   *   send the final bill, which ends the Tab. It does not mean "when a
+   *   response closes". With `onClose: false` the middleware declines the
+   *   close request and the Tab ends at its expiry.
+   *
+   * Defaults: `{ thresholdAtomic: humanToAtomic('0.10'), onClose: true }`.
    */
   lockCadence?: { thresholdAtomic?: string; onClose?: boolean };
+  /**
+   * Bill before delivering anything large. When a voucher would leave at
+   * least this much (atomic, cumulative minus what is already billed)
+   * unbilled, the middleware bills it on chain and waits for the bill to land
+   * before the route runs; if the bill fails, the request is refused with
+   * `402 voucher_unbillable` and nothing is delivered.
+   *
+   * Today unbilled work is at risk: until lane 6's stopping work lands, an
+   * owner who revokes the buyer agent's permission makes every later bill
+   * fail at once, with no grace. Default: `humanToAtomic('0.10')`. Lower it
+   * to bound that risk further, at the cost of one on-chain bill per request
+   * above it.
+   */
+  billBeforeDeliveryAtomic?: AtomicAmount;
 }
 
 /**
@@ -164,6 +182,7 @@ export class InvalidVoucherError extends Error {
       | 'wrong_counterparty'
       | 'non_monotonic'
       | 'voucher_key_stopped'
+      | 'voucher_unbillable'
       | 'voucher_refused'
       | 'channel_busy',
     detail?: string,

@@ -3,16 +3,19 @@
  *
  * The buyer is offline; its latest voucher is already signed and durably
  * stored in the ChannelLedger (`entry.lastVoucher`). When the delivered
- * amount not yet billed reaches the threshold, when a response ends, or at
- * once when the Tab's voucher key is stopping, the middleware prepares
+ * amount not yet billed reaches the threshold, before delivering against a
+ * large unbilled voucher, at once when the Tab's voucher key is stopping, and
+ * for the final bill when the Tab is closed, the middleware prepares
  * `bill_tally` with the kit (`prepareBillTab`), signed by the seller's own
  * billing key, and lands it with the seller's sender. No facilitator takes
  * part.
  *
- * Best-effort by design: a failed bill never blocks or errors the seller's
- * response; it only widens what is delivered but not yet billed, and the next
- * delivery retries. Every error is caught and returned as a result; these
- * helpers never throw to their caller.
+ * The cadence bills are best-effort: a failed bill never blocks or errors
+ * the seller's response; it only widens what is delivered but not yet
+ * billed, and the next delivery retries. The before-delivery bill is the
+ * exception: the middleware refuses the request when it fails. Every error
+ * is caught and returned as a result; these helpers never throw to their
+ * caller.
  *
  * Best-effort is not silent: failures log with console.error and landed bills
  * with console.info.
@@ -56,7 +59,7 @@ export interface BillingContext {
   feePayer: TabSigner;
 }
 
-export type BillReason = 'threshold' | 'response-end' | 'key-stopping' | 'final';
+export type BillReason = 'threshold' | 'before-delivery' | 'key-stopping' | 'final';
 
 function shortChannel(channelId: string): string {
   return `${channelId.slice(0, 12)}…`;
@@ -71,7 +74,7 @@ function logOutcome(channelId: string, voucher: SignedVoucher, reason: BillReaso
   if (!result.error) return; // normal no-op: nothing new to bill
   console.error(
     `[tab/seller] bill FAILED ${where}: ${result.error} (best-effort: not billed yet, ` +
-      'retries at the next threshold or response end)',
+      'retries at the next threshold, or refuses the request when billing before delivery)',
   );
 }
 

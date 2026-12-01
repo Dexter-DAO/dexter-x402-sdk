@@ -94,7 +94,10 @@ export interface Tab {
   /**
    * Close the Tab. The buyer cannot close a Tab on chain yet: close() asks the
    * seller over HTTP to send its final bill, and otherwise the Tab ends at its
-   * expiry (after which close() ends it on chain itself).
+   * expiry (after which close() ends it on chain itself). When the on-chain
+   * buyer close (lane 6's `request_tab_close`) lands before mainnet, close()
+   * also sends it, so a seller that ignores the request cannot hold the Tab
+   * open.
    */
   close(): Promise<TabCloseResult>;
 }
@@ -137,8 +140,11 @@ export interface OpenTabOptions {
   account: TabAccount;
   /** A `@solana/kit` RPC for the kit's reads. */
   rpc: TabsRpc;
-  /** Lands the commit (and, after expiry, the end). See {@link TabTransactionSender}. */
-  send: TabTransactionSender;
+  /**
+   * Lands the commit (and, after expiry, the end). Default: the kit's ready
+   * sender, `createTabSender({ rpc, feePayer })`. Nobody needs to write one.
+   */
+  send?: TabTransactionSender;
   /** Network the Tab lives on. `'solana:mainnet'`. */
   network: TabNetworkId;
   /** The seller's principal address (the 402's `payTo`). */
@@ -155,8 +161,12 @@ export interface OpenTabOptions {
   funding?: TabFunding;
   /** Pays the commit's fees and deposits. Default: `account.operatorKey`. */
   feePayer?: TabSigner;
-  /** The kit's order-number store, so a retried open reuses its order number. */
-  numbers?: TabNumberStore;
+  /**
+   * The kit's order-number store. Required, and it must be durable (a file or
+   * database store, never an in-memory one): it is what stops a crash between
+   * preparing and landing the commit from opening a second Tab on retry.
+   */
+  numbers: TabNumberStore;
   /**
    * A URL behind the seller's `tabMiddleware` that close() asks for the final
    * bill. Default: the last URL this handle streamed from or was opened for.
@@ -198,18 +208,24 @@ export class TabLimitExceededError extends Error {
 }
 
 /**
- * Thrown by openTab when the buyer's own line does not exist yet. `setup`
- * is the kit's typed "needs setup" answer with the steps; nothing was sent.
+ * Thrown by openTab when the buyer's own line does not exist yet. `steps`
+ * (and `setup`, the kit's whole typed "needs setup" answer) say what to do;
+ * nothing was sent.
  */
 export class TabNeedsSetupError extends Error {
   readonly code = 'tab_needs_setup';
+  readonly steps: OpenTabNeedsSetup['steps'];
 
   constructor(public readonly setup: OpenTabNeedsSetup) {
+    const steps = setup.steps.length > 0
+      ? setup.steps.map((step, index) => `${index + 1}. ${step.statement}`).join(' ')
+      : '1. Finish the account setup in the Dexter app.';
     super(
-      'This account needs setup before it can open a Tab: ' +
-        (setup.steps.map((step) => step.description).join('; ') || 'see setup.steps'),
+      'This account cannot open a Tab yet: paying from its own money needs a one-time setup. ' +
+        `Do these steps, then open the Tab again: ${steps} Nothing was charged or sent.`,
     );
     this.name = 'TabNeedsSetupError';
+    this.steps = setup.steps;
   }
 }
 
@@ -228,8 +244,8 @@ export class TabOfferNotUsableError extends Error {
 
 /**
  * Thrown by close() when the seller did not send its final bill and the Tab
- * has not expired. The Tab stays open; call close() again after `expiresAt`
- * to end it on chain.
+ * has not expired. The Tab stays open and its cap stays held until
+ * `expiresAt`; call close() again after that to end it on chain.
  */
 export class TabCloseDeferredError extends Error {
   readonly code = 'tab_close_deferred';
@@ -239,9 +255,10 @@ export class TabCloseDeferredError extends Error {
     public readonly expiresAt: number,
     detail: string,
   ) {
+    const at = new Date(expiresAt * 1000).toISOString();
     super(
-      `The seller did not send its final bill (${detail}). The Tab ends at its expiry ` +
-        `(${new Date(expiresAt * 1000).toISOString()}); call close() again after that to end it on chain.`,
+      `The Tab could not close now (${detail}). Its cap stays held until the Tab expires at ${at}; ` +
+        'call close() again after that time to end it on chain.',
     );
     this.name = 'TabCloseDeferredError';
   }

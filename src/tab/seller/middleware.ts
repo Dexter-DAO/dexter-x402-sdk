@@ -13,12 +13,17 @@
  *     `notAfter`, sequence, and the voucher key's last billable moment.
  *   - It then takes the channel's single-stream lease, persists the voucher
  *     in the ChannelLedger and puts a `SellerTab` on `req.tab`.
- *   - It bills on chain itself with the seller's billing key: at the
- *     `lockCadence` threshold, when each response ends, and at once when the
- *     Tab's voucher key is stopping. No facilitator is involved.
+ *   - It bills on chain itself with the seller's billing key: before the
+ *     route runs when a voucher would leave `billBeforeDeliveryAtomic` or
+ *     more unbilled, at the `lockCadence` threshold as work is delivered, and
+ *     at once when the Tab's voucher key is stopping. No facilitator is
+ *     involved.
  *   - A request carrying `x-tab-close: final-bill` is the buyer asking the
  *     seller to close: the middleware sends the final bill and answers with
  *     its result instead of running the route.
+ *   - Once a Tab it serves has ended and been collected, it sends the closes
+ *     (`prepareCloseTab`) with the seller's fee payer, getting back the
+ *     deposits the seller put up. A keeper is only the backstop.
  */
 
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
@@ -40,9 +45,10 @@ import {
 import { atomicToHuman, humanToAtomic } from '../amounts';
 import { TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST } from '../tab';
 import {
+  addressBytes,
   kitRefusalCode,
   loadAccountTabs,
-  type AccountTabsKit,
+  type TabsKit,
   type AccountTabState,
   type SignedVoucher,
   type TabSigner,
@@ -72,10 +78,13 @@ export interface TabMiddlewareConfig extends TabMiddlewareOptions {
   offer: string;
   /** The seller's billing key: signs every bill. */
   billingKey: TabSigner;
-  /** Pays the bills' transaction fees. */
+  /** Pays the bills' and closes' transaction fees. */
   feePayer: TabSigner;
-  /** Lands a prepared transaction and returns its signature. */
-  send: TabTransactionSender;
+  /**
+   * Lands a prepared transaction and returns its signature. Default: the
+   * kit's ready sender, `createTabSender({ rpc, feePayer })`.
+   */
+  send?: TabTransactionSender;
 }
 
 /** Header the buyer sends with each paid request. Base64 JSON voucher envelope. */
@@ -143,9 +152,9 @@ function assertLedgerSafety(
 export interface SellerTabFacts {
   channelId: string;
   network: TabMiddlewareOptions['network'];
-  voucherKey: Uint8Array;
+  voucherKey: string;
   voucherKeyStatus: VoucherKeyStatus;
-  lastBillableAt: number | null;
+  billableUntil: number;
   cumulativeAtomic: bigint;
   deliveredBaselineAtomic: bigint;
 }
@@ -153,9 +162,9 @@ export interface SellerTabFacts {
 export class SellerTabImpl implements SellerTab {
   readonly channelId: string;
   readonly network: TabMiddlewareOptions['network'];
-  readonly voucherKey: Uint8Array;
+  readonly voucherKey: string;
   readonly voucherKeyStatus: VoucherKeyStatus;
-  readonly lastBillableAt: number | null;
+  readonly billableUntil: number;
   private cumulativeAtomic: bigint;
   private readonly deliveredBaselineAtomic: bigint;
 
@@ -168,14 +177,14 @@ export class SellerTabImpl implements SellerTab {
     this.network = facts.network;
     this.voucherKey = facts.voucherKey;
     this.voucherKeyStatus = facts.voucherKeyStatus;
-    this.lastBillableAt = facts.lastBillableAt;
+    this.billableUntil = facts.billableUntil;
     this.cumulativeAtomic = facts.cumulativeAtomic;
     this.deliveredBaselineAtomic = facts.deliveredBaselineAtomic;
   }
 
-  /** @deprecated Use `voucherKey`; the same bytes. */
+  /** @deprecated Use `voucherKey`; the voucher key's 32 public-key bytes. */
   get sessionPublicKey(): Uint8Array {
-    return this.voucherKey;
+    return addressBytes(this.voucherKey);
   }
 
   cumulative(): HumanAmount {
@@ -218,27 +227,30 @@ function decodeVoucherHeader(header: unknown): SignedVoucher {
   }
 }
 
-/** Map a kit refusal to the middleware's 402 reason. KIT-SHAPE: the codes. */
+/** Map a kit refusal code (tab-vouchers.ts) to the middleware's 402 reason. */
 function refusalReason(code: string | undefined): InvalidVoucherError['reason'] {
   switch (code) {
-    case 'signature_invalid':
-    case 'wrong_key':
+    case 'TAB_VOUCHER_SIGNATURE':
+    case 'TAB_VOUCHER_KEY':
+    case 'TAB_VOUCHER_CHANNEL':
+    case 'TAB_VOUCHER_AMOUNT':
+    case 'TAB_VOUCHER_METER_COUNT':
+    case 'TAB_VOUCHER_QUANTITIES':
       return 'signature_invalid';
-    case 'not_forward':
-    case 'sequence':
+    case 'TAB_VOUCHER_NOT_FORWARD':
+    case 'TAB_VOUCHER_SEQUENCE':
+    case 'TAB_VOUCHER_PRICE_UNMOVED':
       return 'non_monotonic';
-    case 'above_cap':
-    case 'quantity_above_max':
+    case 'TAB_VOUCHER_OVER_CAP':
+    case 'TAB_VOUCHER_METER_MAXIMUM':
       return 'cap_exceeded';
-    case 'key_stopped':
-    case 'past_last_billable':
+    case 'TAB_VOUCHER_KEY_STOPPED':
+    case 'TAB_VOUCHER_PAST_BILLABLE':
       return 'voucher_key_stopped';
-    case 'not_after':
-    case 'expired':
+    case 'TAB_VOUCHER_NOT_AFTER':
       return 'tab_expired';
-    case 'wrong_seller':
-    case 'wrong_offer':
-      return 'wrong_counterparty';
+    case 'TAB_CLOSED':
+      return 'tab_closed';
     default:
       return 'voucher_refused';
   }
@@ -248,46 +260,52 @@ function nowUnix(): number {
   return Math.floor(Date.now() / 1000);
 }
 
-/** Unix seconds as a number, or null. */
-function lastBillableUnix(state: AccountTabState): number | null {
-  return state.lastBillableAt === null ? null : Number(state.lastBillableAt);
-}
-
 /**
  * Refuse a voucher whose key can no longer be billed against. The kit's
- * verifier refuses these too (ruled); this check keeps the refusal typed and
- * cheap before anything else runs.
+ * verifier refuses these too; this check keeps the refusal typed and cheap
+ * before anything else runs.
  */
-function assertKeyBillable(state: AccountTabState): void {
+function assertKeyBillable(state: AccountTabState, cumulative: bigint): void {
   if (state.voucherKeyStatus === 'stopped') {
     throw new InvalidVoucherError('voucher_key_stopped', 'the Tab\'s voucher key is stopped');
   }
-  const last = lastBillableUnix(state);
-  if (last !== null && nowUnix() >= last) {
+  if (BigInt(nowUnix()) > state.billableUntil) {
     throw new InvalidVoucherError(
       'voucher_key_stopped',
-      `the Tab's voucher key stopped being billable at ${last}`,
+      `the Tab's voucher key stopped being billable at ${state.billableUntil}`,
+    );
+  }
+  if (
+    state.voucherKeyStatus === 'stopping'
+    && (state.billableUpToAmount === undefined || cumulative > state.billableUpToAmount)
+  ) {
+    throw new InvalidVoucherError(
+      'voucher_key_stopped',
+      `the Tab's voucher key is stopping; vouchers above ${state.billableUpToAmount ?? 0n} cannot be billed`,
     );
   }
 }
 
 /** Read the voucher's Tab and check it is this seller's, under this offer. */
 async function readSellersTab(
-  kit: AccountTabsKit,
+  kit: TabsKit,
   config: TabMiddlewareConfig,
   seller: string,
   channelId: string,
 ): Promise<AccountTabState> {
-  let state: AccountTabState;
+  let state: AccountTabState | undefined;
   try {
     state = await kit.readTab(config.rpc, channelId);
   } catch (error) {
-    // A kit refusal (no such Tab, wrong owner, wrong layout) is the buyer's;
+    // A kit refusal (TAB_NOT_RUNNING_TAB, a wrong layout) is the buyer's;
     // anything else (an RPC outage) is the seller's and goes to next(err).
     if (kitRefusalCode(error) !== undefined) {
       throw new InvalidVoucherError('voucher_refused', (error as Error).message);
     }
     throw error;
+  }
+  if (!state) {
+    throw new InvalidVoucherError('voucher_refused', `no Tab at ${channelId} (never opened, or closed after it ended)`);
   }
   try {
     kit.checkTabForSeller(state, { seller, offer: config.offer });
@@ -302,22 +320,24 @@ async function readSellersTab(
  * the per-voucher limit. Returns the cumulative and the increment over the
  * higher of the chain's billed frontier and the last accepted voucher.
  */
-function verifyVoucher(
-  kit: AccountTabsKit,
+async function verifyVoucher(
+  kit: TabsKit,
   state: AccountTabState,
   voucher: SignedVoucher,
   lastAccepted: SignedVoucher | null,
   maxPerVoucherAtomic: bigint,
-): { cumulative: bigint; increment: bigint } {
+): Promise<{ cumulative: bigint; increment: bigint }> {
+  // The key's standing first: a stopped key also reads as !isOpen, and the
+  // seller should see why.
+  assertKeyBillable(state, BigInt(voucher.payload.cumulativeAmount));
   if (!state.isOpen || state.finalBilled) {
-    throw new InvalidVoucherError('tab_closed', `Tab ${state.address} is closed`);
+    throw new InvalidVoucherError('tab_closed', `Tab ${state.channelId} is closed`);
   }
-  if (BigInt(nowUnix()) >= state.expiresAt) {
-    throw new InvalidVoucherError('tab_expired', `Tab ${state.address} expired at ${state.expiresAt}`);
+  if (BigInt(nowUnix()) > state.expiresAt) {
+    throw new InvalidVoucherError('tab_expired', `Tab ${state.channelId} expired at ${state.expiresAt}`);
   }
-  assertKeyBillable(state);
   try {
-    kit.verifyTabVoucher(state, voucher, lastAccepted ?? undefined);
+    await kit.verifyTabVoucher(state, voucher, lastAccepted ?? undefined);
   } catch (error) {
     throw new InvalidVoucherError(refusalReason(kitRefusalCode(error)), (error as Error).message);
   }
@@ -365,9 +385,22 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       : config.sellerPubkey
   ).toBase58();
   new PublicKey(config.offer); // validate at construction, not per request
-  if (!config.rpc || !config.billingKey || !config.feePayer || typeof config.send !== 'function') {
-    throw new Error('tabMiddleware needs rpc, billingKey, feePayer and send');
+  if (!config.rpc || !config.billingKey || !config.feePayer) {
+    throw new Error('tabMiddleware needs rpc, billingKey and feePayer');
   }
+  if (config.send !== undefined && typeof config.send !== 'function') {
+    throw new Error('tabMiddleware send must be a function when given');
+  }
+  // The kit's ready sender unless the seller passed one; created on first use
+  // because the kit loads lazily.
+  let defaultSender: TabTransactionSender | null = null;
+  const send: TabTransactionSender = async (transaction) => {
+    if (config.send) return config.send(transaction);
+    if (!defaultSender) {
+      defaultSender = (await loadAccountTabs()).createTabSender({ rpc: config.rpc, feePayer: config.feePayer });
+    }
+    return defaultSender(transaction);
+  };
 
   const maxPerVoucherAtomic = config.maxPerVoucherAtomic
     ? BigInt(config.maxPerVoucherAtomic)
@@ -377,9 +410,14 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
     thresholdAtomic: config.lockCadence?.thresholdAtomic ?? humanToAtomic('0.10'),
     onClose: config.lockCadence?.onClose ?? true,
   };
+  const billBeforeDeliveryAtomic = BigInt(config.billBeforeDeliveryAtomic ?? humanToAtomic('0.10'));
+  if (billBeforeDeliveryAtomic <= 0n) {
+    throw new Error('billBeforeDeliveryAtomic must be > 0');
+  }
+
   const billing: BillingContext = {
     rpc: config.rpc,
-    send: config.send,
+    send,
     billingKey: config.billingKey,
     feePayer: config.feePayer,
   };
@@ -393,6 +431,38 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       lastCrystallizedCumulativeAtomic:
         current >= BigInt(billedCumulative) ? current.toString() : billedCumulative,
     };
+  };
+
+  /**
+   * Once a Tab has ended by its final bill, send its closes with the seller's
+   * fee payer: the deposits the seller put up come back. `prepareCloseTab`
+   * returns no step until the Tab's bills are collected, so a Tab seen before
+   * then is tried again the next time it is seen. Detached and best-effort: a
+   * failure here never fails the request it rides behind, and a keeper is the
+   * backstop.
+   */
+  const closesSent = new Set<string>();
+  const sendClosesIfDone = (kit: TabsKit, state: AccountTabState | undefined): void => {
+    if (!state || !state.finalBilled || closesSent.has(state.channelId)) return;
+    closesSent.add(state.channelId);
+    void (async () => {
+      const steps = await kit.prepareCloseTab(config.rpc, { tab: state.channelId, payer: config.feePayer });
+      if (steps.length === 0) {
+        closesSent.delete(state.channelId); // not collected yet
+        return;
+      }
+      for (const step of steps) {
+        await send({ rpc: config.rpc, instructions: step.instructions, feePayer: config.feePayer, purpose: 'close-tab' });
+      }
+      console.info(`[tab/seller] closes sent channel=${state.channelId.slice(0, 12)}… steps=${steps.length}`);
+    })().catch((error) => {
+      closesSent.delete(state.channelId);
+      console.error(
+        `[tab/seller] closes FAILED channel=${state.channelId.slice(0, 12)}… ` +
+          '(deposits not yet returned; retried the next time this Tab is seen, keeper is the backstop):',
+        error,
+      );
+    });
   };
 
   return async (req: Request, res: Response, next: NextFunction) => {
@@ -453,6 +523,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       const kit = await loadAccountTabs();
       const state = await readSellersTab(kit, config, seller, channelId);
       assertResponseOpen();
+      sendClosesIfDone(kit, state);
 
       if (req.headers[TAB_CLOSE_HEADER] === TAB_CLOSE_REQUEST) {
         await handleCloseRequest(kit, state, voucher, channelId, res);
@@ -463,7 +534,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       //    before taking the lease, so an invalid voucher cannot hold a
       //    channel's lease against its real buyer.
       const persisted = await ledger.get(channelId);
-      verifyVoucher(kit, state, voucher, persisted?.lastVoucher ?? null, maxPerVoucherAtomic);
+      await verifyVoucher(kit, state, voucher, persisted?.lastVoucher ?? null, maxPerVoucherAtomic);
 
       // 3. One live stream per channel: acquire the lease or reject. Closes
       //    the concurrent-same-channel over-delivery rug.
@@ -533,7 +604,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       const prior = await ledger.get(channelId);
       assertResponseOpen();
       if (prior?.lastVoucher && (!persisted?.lastVoucher || !sameVoucher(prior.lastVoucher, persisted.lastVoucher))) {
-        verifyVoucher(kit, state, voucher, prior.lastVoucher, maxPerVoucherAtomic);
+        await verifyVoucher(kit, state, voucher, prior.lastVoucher, maxPerVoucherAtomic);
       }
       const cumulative = BigInt(voucher.payload.cumulativeAmount);
 
@@ -560,6 +631,18 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
         }
       };
 
+      // The Tab's effective tail (the smaller of the offer's tail and the
+      // buyer's ceiling) bounds what may go unbilled: thresholdAtomic and
+      // billBeforeDeliveryAtomic are the seller's own earlier triggers, never
+      // later ones. A tail of 0 is read as unset (today's grants admit only 0).
+      const tail = state.tail > 0n ? state.tail : null;
+      const atMostTail = (value: bigint): bigint => (tail !== null && tail < value ? tail : value);
+      const requestCadence: BillingCadence = {
+        ...cadence,
+        thresholdAtomic: atMostTail(BigInt(cadence.thresholdAtomic)).toString(),
+      };
+      const upfrontAt = atMostTail(billBeforeDeliveryAtomic);
+
       // Bills are detached from delivery but must observe one another's
       // durable "last billed" mark: serialize this request's bills, and make
       // each re-read the ledger after the previous one persisted.
@@ -569,7 +652,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
           const latest = await ledger.get(channelId);
           if (!latest) return;
           const result = reason === 'threshold'
-            ? await maybeBillTab(latest, channelId, billing, cadence)
+            ? await maybeBillTab(latest, channelId, billing, requestCadence)
             : await billTabNow(latest, channelId, billing, reason);
           if (result.billed && result.billedCumulativeAtomic !== undefined) {
             await persistBackgroundMutation(advanceLastBilled(result.billedCumulativeAtomic));
@@ -583,15 +666,6 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
           );
         });
       };
-
-      let responseEndBilled = false;
-      const billOnResponseEnd = () => {
-        if (!cadence.onClose || responseEndBilled) return;
-        responseEndBilled = true;
-        queueBill('response-end');
-      };
-      res.on('close', billOnResponseEnd);
-      res.on('finish', billOnResponseEnd);
 
       // 5. Persist the accepted voucher without touching delivered (each meter
       //    charge advances delivered before its chunk is sent). The Tab's
@@ -607,13 +681,38 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
         );
       }
       const deliveredBaselineAtomic = seedAtomic !== null ? frontier : priorDelivered;
+
+      // 5b. Bill before delivering anything large. Until lane 6's stopping
+      //     work lands, an owner revoking the buyer agent's permission makes
+      //     every later bill fail at once, so a large unbilled span is billed
+      //     on chain before the route can deliver against it. Nothing is
+      //     persisted until the bill lands; a failed bill refuses the request.
+      const priorBilled = BigInt(prior?.lastCrystallizedCumulativeAtomic ?? '0');
+      let billedThrough = frontier > priorBilled ? frontier : priorBilled;
+      if (cumulative - billedThrough >= upfrontAt) {
+        const upfront = await billTabNow(
+          { lastVoucher: voucher, deliveredCumulativeAtomic: deliveredBaselineAtomic.toString(), lastCrystallizedCumulativeAtomic: billedThrough.toString() },
+          channelId,
+          billing,
+          'before-delivery',
+        );
+        if (!upfront.billed) {
+          throw new InvalidVoucherError(
+            'voucher_unbillable',
+            `this voucher leaves ${cumulative - billedThrough} unbilled and could not be billed before delivery: ${upfront.error ?? 'not billed'}`,
+          );
+        }
+        billedThrough = cumulative;
+      }
+      assertResponseOpen();
+
       await ledger.update(channelId, lease, (cur) => {
         const lastBilled = BigInt(cur?.lastCrystallizedCumulativeAtomic ?? '0');
         return {
           ...(cur ?? {}),
           lastVoucher: voucher,
           deliveredCumulativeAtomic: seedAtomic ?? (cur ? cur.deliveredCumulativeAtomic : '0'),
-          lastCrystallizedCumulativeAtomic: (frontier > lastBilled ? frontier : lastBilled).toString(),
+          lastCrystallizedCumulativeAtomic: (billedThrough > lastBilled ? billedThrough : lastBilled).toString(),
         };
       });
       assertResponseOpen();
@@ -631,7 +730,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
           network: config.network,
           voucherKey: voucher.voucherKey,
           voucherKeyStatus: state.voucherKeyStatus,
-          lastBillableAt: lastBillableUnix(state),
+          billableUntil: Number(state.billableUntil),
           cumulativeAtomic: cumulative,
           deliveredBaselineAtomic,
         },
@@ -701,7 +800,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
      * answer with its result. The route does not run.
      */
     async function handleCloseRequest(
-      kit: AccountTabsKit,
+      kit: TabsKit,
       state: AccountTabState,
       presented: SignedVoucher,
       channelId: string,
@@ -709,6 +808,13 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
     ): Promise<void> {
       if (!state.isOpen || state.finalBilled) {
         response.status(409).json({ error: 'tab_already_closed', detail: `Tab ${channelId} is closed` });
+        return;
+      }
+      if (!cadence.onClose) {
+        response.status(409).json({
+          error: 'final_bill_declined',
+          detail: 'this seller does not send a final bill on request (lockCadence.onClose is off); the Tab ends at its expiry',
+        });
         return;
       }
       const lease = await ledger.tryAcquireLease(channelId, leaseTtlMs);
@@ -721,7 +827,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       let billVoucher: SignedVoucher | null = durable?.lastVoucher ?? null;
       if (!billVoucher || !sameVoucher(billVoucher, presented)) {
         try {
-          verifyVoucher(kit, state, presented, billVoucher, maxPerVoucherAtomic);
+          await verifyVoucher(kit, state, presented, billVoucher, maxPerVoucherAtomic);
           billVoucher = presented;
           await ledger.update(channelId, lease, (cur) => ({
             ...(cur ?? { deliveredCumulativeAtomic: '0' }),
@@ -749,6 +855,12 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
         settleTx: result.signature ?? '',
         settledAmountAtomic: result.billedCumulativeAtomic,
       });
+      // The Tab has ended. Once it is collected, return the deposits.
+      void kit.readTab(config.rpc, channelId)
+        .then((after) => sendClosesIfDone(kit, after))
+        .catch((error) => {
+          console.error(`[tab/seller] post-close read FAILED channel=${channelId.slice(0, 12)}…:`, error);
+        });
     }
   };
 }

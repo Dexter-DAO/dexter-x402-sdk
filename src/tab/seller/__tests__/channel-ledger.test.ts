@@ -93,7 +93,7 @@ describe('InMemoryChannelLedger', () => {
     const stored = serializeChannelLedgerEntry(entry);
     expect(stored.version).toBe(CHANNEL_LEDGER_ENTRY_VERSION);
     expect(stored.version).toBe(2);
-    expect(stored.lastVoucher?.voucherKey).toBe('01'.repeat(32));
+    expect(stored.lastVoucher?.voucherKey).toBe(tabId(0x1));
     const back = deserializeChannelLedgerEntry(JSON.parse(JSON.stringify(stored)));
     expect(back.lastVoucher?.payload).toEqual(entry.lastVoucher.payload);
     expect(back.lastVoucher?.signature).toEqual(entry.lastVoucher.signature);

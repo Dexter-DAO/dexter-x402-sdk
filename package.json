@@ -73,6 +73,7 @@
     "REFERENCE.md",
     "CHANGELOG.md",
     "docs/mcp.md",
+    "docs/tab-scheme.md",
     "examples/mcp-paid-tool.ts",
     "LICENSE",
     "assets/*.svg"

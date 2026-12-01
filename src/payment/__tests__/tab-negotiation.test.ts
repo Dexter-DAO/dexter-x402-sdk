@@ -13,6 +13,7 @@ import type { Tab } from '../../tab/types';
 import type { SignedVoucher } from '../../tab/types';
 import {
   createFakeKit,
+  fakeNumbers,
   fakeSigner,
   randomAddress,
   uninstallFakeKit,
@@ -78,7 +79,7 @@ function makeFakeTab(counterparty: string, voucherVersion: 1 | 2 = 1): Tab & {
         notAfter: 0,
         reference: '00'.repeat(32),
       },
-      voucherKey: new Uint8Array(32).fill(1),
+      voucherKey: SELLER_PUBKEY,
       signature: new Uint8Array(64).fill(3),
     }),
   );
@@ -118,6 +119,7 @@ async function makeRealTab(): Promise<
     account: { principal: randomAddress(), operator: randomAddress(), mandate: randomAddress(), operatorKey: fakeSigner() },
     rpc: {},
     send: fake.send,
+    numbers: fakeNumbers(),
     network: 'solana:mainnet',
     seller: SELLER_PUBKEY, // matches TAB_ACCEPT.payTo
     offer,
@@ -184,7 +186,7 @@ describe('v2Strategy.pay — tab negotiation', () => {
     );
     expect(decoded.payload.cumulativeAmount).toBe('5000');
     expect(decoded.payload.quantities).toEqual(['5000']);
-    expect(decoded.voucherKey).toBe('01'.repeat(32));
+    expect(decoded.voucherKey).toBe(SELLER_PUBKEY);
     expect(decoded.signature).toBe('03'.repeat(64));
 
     // The file's real success shape.

@@ -1,7 +1,8 @@
 /**
  * One JSON shape for a SignedVoucher everywhere x402 writes it down: the
  * `X-Tab-Voucher` header, the seller's ChannelLedger and the deprecated
- * VoucherStore. Byte fields are hex; amounts are canonical decimal strings.
+ * VoucherStore. The voucher key is an address (base58), the signature and
+ * reference are hex, and amounts are canonical decimal strings.
  */
 
 import bs58 from 'bs58';
@@ -10,7 +11,7 @@ import type { SignedVoucher, VoucherPayload } from './account-tabs';
 
 export interface SerializedSignedVoucher {
   payload: VoucherPayload;
-  /** 32-byte Ed25519 public key, hex. */
+  /** The voucher key's address (base58). */
   voucherKey: string;
   /** 64-byte Ed25519 signature, hex. */
   signature: string;
@@ -53,6 +54,13 @@ export function isCanonicalAddress(value: unknown): value is string {
   } catch {
     return false;
   }
+}
+
+function readAddress(raw: unknown): string {
+  if (!isCanonicalAddress(raw)) {
+    throw new MalformedVoucherError('voucherKey must be an address (canonical base58)');
+  }
+  return raw;
 }
 
 function readPayload(raw: unknown): VoucherPayload {
@@ -100,7 +108,7 @@ export function serializeSignedVoucher(voucher: SignedVoucher): SerializedSigned
       notAfter: voucher.payload.notAfter,
       reference: voucher.payload.reference,
     },
-    voucherKey: bytesToHex(voucher.voucherKey),
+    voucherKey: voucher.voucherKey,
     signature: bytesToHex(voucher.signature),
   };
 }
@@ -113,7 +121,7 @@ export function deserializeSignedVoucher(raw: unknown): SignedVoucher {
   const v = raw as Record<string, unknown>;
   return {
     payload: readPayload(v.payload),
-    voucherKey: hexToBytes(v.voucherKey, 32, 'voucherKey'),
+    voucherKey: readAddress(v.voucherKey),
     signature: hexToBytes(v.signature, 64, 'signature'),
   };
 }

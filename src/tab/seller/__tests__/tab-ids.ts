@@ -16,7 +16,7 @@ export function fakeVoucher(channelId: string, cumulativeAmount: string, sequenc
       notAfter: 0,
       reference: '00'.repeat(32),
     },
-    voucherKey: new Uint8Array(32).fill(1),
+    voucherKey: tabId(0x1),
     signature: new Uint8Array(64).fill(3),
   };
 }

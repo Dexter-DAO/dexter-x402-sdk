@@ -33,7 +33,6 @@ import {
   UnsupportedNetworkError,
 } from './types';
 import {
-  isAmountOnlyPriceList,
   loadAccountTabs,
   type AccountTabState,
   type SignedVoucher,
@@ -106,11 +105,11 @@ class TabImpl implements Tab {
 
   constructor(internals: TabInternals) {
     this.internals = internals;
-    this.channelId = internals.chain.address;
+    this.channelId = internals.chain.channelId;
     this.network = internals.network;
     this.counterparty = internals.counterparty;
     this.initialCumulativeAtomic = internals.chain.frontier.price;
-    this.initialSequenceNumber = internals.chain.frontier.sequenceNumber;
+    this.initialSequenceNumber = Number(internals.chain.frontier.sequenceNumber);
     this.cumulativeAtomic = this.initialCumulativeAtomic;
     this.sequenceNumber = this.initialSequenceNumber;
     this.closeUrl = internals.closeUrl;
@@ -291,10 +290,11 @@ class TabImpl implements Tab {
   /**
    * Close the Tab. The buyer cannot close a Tab on chain yet, so close() asks
    * the seller over HTTP to send its final bill, and otherwise the Tab ends at
-   * its expiry.
+   * its expiry. The on-chain buyer close comes in a later kit version.
    *
    * 1. Expired: end the Tab on chain (`prepareEndTab`, which anyone may send
-   *    after expiry) and report what its bills captured.
+   *    once `readTab` reports `endSendableAt` reached) and report what its
+   *    bills captured.
    * 2. A voucher was signed: POST it to the seller with `x-tab-close`. The
    *    seller's middleware sends its final bill and answers with the result.
    *
@@ -318,7 +318,7 @@ class TabImpl implements Tab {
       if (!this.lastSignedVoucher) {
         throw new TabCloseDeferredError(
           this.internals.expiresAtUnix,
-          'this handle signed no voucher, so there is nothing for the seller to bill',
+          'this Tab has signed no voucher yet, so there is nothing for the seller to bill',
         );
       }
 
@@ -339,11 +339,24 @@ class TabImpl implements Tab {
   private async endAfterExpiry(): Promise<TabCloseResult> {
     const kit = await loadAccountTabs();
     const { rpc, send, feePayer } = this.internals;
+    const state = await kit.readTab(rpc, this.channelId);
+    if (!state) throw new TabClosedError(this.channelId); // its closes already ran
+    if (state.finalBilled) {
+      // The seller's final bill already ended it.
+      return { settledAmount: atomicToHuman(state.spent.toString()), settleTx: '', endedBy: 'seller-final-bill' };
+    }
+    const nowSec = BigInt(Math.floor(Date.now() / 1000));
+    if (state.endSendableAt === 0n || nowSec < state.endSendableAt) {
+      throw new TabCloseDeferredError(
+        this.internals.expiresAtUnix,
+        `the Tab cannot be ended on chain before ${state.endSendableAt}`,
+      );
+    }
     const prepared = await kit.prepareEndTab(rpc, { tab: this.channelId, payer: feePayer });
     const settleTx = await send({ rpc, instructions: prepared.instructions, feePayer, purpose: 'end-tab' });
     const after = await kit.readTab(rpc, this.channelId);
     return {
-      settledAmount: atomicToHuman(after.spent.toString()),
+      settledAmount: atomicToHuman((after ?? state).spent.toString()),
       settleTx,
       endedBy: 'end-after-expiry',
     };
@@ -444,9 +457,13 @@ export async function openTab(options: OpenTabOptions): Promise<Tab> {
   }
   const expiresAtUnix = Math.floor(Date.now() / 1000) + durationSec;
 
+  if (!options.numbers) {
+    throw new Error('openTab needs numbers: a durable order-number store (never an in-memory one)');
+  }
   const kit = await loadAccountTabs();
-  const { rpc, send, account } = options;
+  const { rpc, account } = options;
   const feePayer = options.feePayer ?? account.operatorKey;
+  const send = options.send ?? kit.createTabSender({ rpc, feePayer });
 
   // Refuse an offer this handle cannot serve before anything is sent.
   const offerRecord = await kit.readTabOffer(rpc, offer);
@@ -456,7 +473,7 @@ export async function openTab(options: OpenTabOptions): Promise<Tab> {
   if (offerRecord.paused) {
     throw new TabOfferNotUsableError('paused', `offer ${offer} is paused`);
   }
-  if (!isAmountOnlyPriceList(kit, offerRecord.priceList.meters)) {
+  if (!kit.isAmountOnlyTab({ tariffHash: offerRecord.priceList.tariffHash })) {
     throw new TabOfferNotUsableError(
       'not_amount_only',
       'x402 vouchers are amounts; the offer must post the amount-only price list',
@@ -472,17 +489,25 @@ export async function openTab(options: OpenTabOptions): Promise<Tab> {
     cap: totalCapAtomic,
     expiresAt: BigInt(expiresAtUnix),
     funding: options.funding ?? 'own',
-    ...(options.numbers !== undefined ? { numbers: options.numbers } : {}),
+    numbers: options.numbers,
     payer: feePayer,
   });
   if (preparation.status === 'needs-setup') {
     throw new TabNeedsSetupError(preparation);
   }
   if (preparation.status === 'prepared') {
+    // A long price list grows the tally book first: those transactions land
+    // in order before the commit.
+    for (const instructions of preparation.before ?? []) {
+      await send({ rpc, instructions, feePayer, purpose: 'open-tab' });
+    }
     await send({ rpc, instructions: preparation.instructions, feePayer, purpose: 'open-tab' });
   }
 
   const chain = await kit.readTab(rpc, preparation.tab);
+  if (!chain) {
+    throw new Error(`tab_open_readback_missing: no Tab at ${preparation.tab} after the commit`);
+  }
   if (chain.seller !== seller || chain.offer !== offer) {
     throw new Error(`tab_open_readback_mismatch: Tab ${preparation.tab} is not under offer ${offer} of ${seller}`);
   }

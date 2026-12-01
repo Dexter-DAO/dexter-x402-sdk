@@ -2,67 +2,103 @@
  * The slice of `@dexterai/account/tabs` that `@dexterai/x402/tab` uses.
  *
  * An x402 Tab is a ClaimsCore Running Tab on the Dexter Account. The buyer's
- * operator signs one commit under the seller's standing offer, the operator
- * key signs cumulative tallies (the vouchers), and the seller's own billing
- * key bills them on chain. No facilitator signs or sends any Tab step.
+ * operator signs one commit under the seller's standing offer, the Tab's
+ * voucher key (today the operator key) signs cumulative tallies (the
+ * vouchers), and the seller's own billing key bills them on chain. No
+ * facilitator signs or sends any Tab step.
  *
- * `@dexterai/account/tabs` is not published yet. This file declares the ruled
- * surface (TABS-API.md Part 2 plus the CREDIT SEAT 2 ruling of Nov 30, 2026)
- * as types only, and loads the real module lazily behind one function. Every
- * detail the documents do not spell out (field names inside records, error
- * shapes, amount encodings) carries a `KIT-SHAPE:` comment so it can be
- * reconciled against the kit when it lands.
+ * `@dexterai/account/tabs` is not published yet. This file declares the kit
+ * surface x402 calls, as types only, matching the kit source at
+ * dexter-account `feat/kit-tabs-20261130` 0f958ab9 (`tab-vouchers.ts`,
+ * `tab-state.ts`, `tab-api.ts`, `tabs.ts`) and TABS-API.md. What the kit has
+ * not built yet carries a `KIT-SHAPE:` comment. The real module loads lazily
+ * behind {@link loadAccountTabs}, which also converts, in one place, between
+ * the kit's bigint voucher and x402's wire voucher (decimal strings, hex).
  *
- * x402 depends on `@dexterai/account` as an OPTIONAL peer. Nothing in the
- * `exact` scheme, `./wire` or any other entry touches this module.
+ * x402 depends on `@dexterai/account` as an OPTIONAL peer, and stays free of
+ * `@solana/kit`: kit objects (RPC, signers, instructions) pass through opaque.
  */
+
+import bs58 from 'bs58';
 
 import type { AtomicAmount } from './amounts';
 
 /** The module x402 loads. Named once so the error and the loader agree. */
 export const ACCOUNT_TABS_MODULE = '@dexterai/account/tabs';
 
-// ── Values the kit passes around ────────────────────────────────────────
+// ── Values the kit passes around (opaque to x402) ───────────────────────
 
 /** A base58 Solana address (the kit's branded `Address`). */
 export type TabAddress = string;
 
-/**
- * A `@solana/kit` RPC (`Rpc<SolanaRpcApi>`). x402 does not depend on
- * `@solana/kit`; it hands this object to the kit untouched.
- */
+/** A `@solana/kit` RPC the kit's readers accept (the kit's `TabsRpc`). */
 export type TabsRpc = object;
 
 /**
- * A `@solana/kit` `TransactionSigner`. x402 reads only its address and hands
- * the signer to the kit, which embeds it in the instructions it prepares.
+ * A `@solana/kit` signer. The operator key that signs vouchers must be a
+ * `MessagePartialSigner` (a `KeyPairSigner` is one); a signer that pays or
+ * bills is a `TransactionSigner`. x402 reads only `address`.
  */
 export interface TabSigner {
   readonly address: TabAddress;
 }
 
-/** A `@solana/kit` `Instruction`, opaque to x402. */
+/** A `@solana/kit` `Instruction`. */
 export type TabInstruction = object;
 
 /**
  * The kit's `NumberStore`: allocates the commit's order number once per
- * intent. Opaque to x402.
+ * intent and persists it. It must be durable: it is what stops a crash
+ * between preparing and landing a commit from opening a second Tab.
  */
 export type TabNumberStore = object;
 
-/** Whether the key that signs a Tab's vouchers can still be billed against. */
+/**
+ * The voucher key's standing on a Tab. Until lane 6's retired-key path lands
+ * the kit never reports `'stopping'`: a stop leaves no grace, and the key goes
+ * straight to `'stopped'`.
+ */
 export type VoucherKeyStatus = 'live' | 'stopping' | 'stopped';
 
-// ── Vouchers (the program's tallies) ────────────────────────────────────
+/**
+ * The fixed meter id of the amount-only price list: the UTF-8 text
+ * `DEXTER:TAB-AMOUNT:1` followed by zeros, 32 bytes. The kit exports it as
+ * `TAB_AMOUNT_METER_ID`; this copy lets x402 name the value without loading
+ * the kit.
+ */
+export const TAB_AMOUNT_METER_ID: Uint8Array = (() => {
+  const id = new Uint8Array(32);
+  id.set(new TextEncoder().encode('DEXTER:TAB-AMOUNT:1'));
+  return id;
+})();
+
+// ── The kit's vouchers (tab-vouchers.ts) ────────────────────────────────
+
+/** The kit's `VoucherPayload`: bigint base units, a 32-byte reference. */
+export interface KitVoucherPayload {
+  channelId: TabAddress;
+  cumulativeAmount: bigint;
+  sequenceNumber: bigint;
+  quantities: readonly bigint[];
+  /** Cluster time; 0n for none. */
+  notAfter: bigint;
+  reference: Uint8Array;
+}
+
+/** The kit's `SignedVoucher`. */
+export interface KitSignedVoucher {
+  payload: KitVoucherPayload;
+  voucherKey: TabAddress;
+  signature: Uint8Array;
+}
+
+// ── x402's voucher (the wire and ledger form) ───────────────────────────
 
 /**
- * What a voucher commits to. The kit is the source of this type; x402 keeps
- * the name.
- *
- * KIT-SHAPE: the kit's amounts are bigint base units. x402's wire and ledger
- * carry them as canonical decimal strings, as `VoucherPayload` always has. If
- * the kit's own type uses bigint/bytes, the conversion lives in this file's
- * loader and nowhere else.
+ * What a voucher commits to, in x402's wire form: the kit's `VoucherPayload`
+ * with amounts as canonical decimal strings, the sequence and `notAfter` as
+ * numbers and `reference` as hex. The loader converts to and from the kit's
+ * bigint form.
  */
 export interface VoucherPayload {
   /** The Tab's address (base58). */
@@ -71,122 +107,128 @@ export interface VoucherPayload {
   cumulativeAmount: AtomicAmount;
   /** Strictly increasing per Tab. */
   sequenceNumber: number;
-  /**
-   * One cumulative count per meter of the Tab's price list, in the list's
-   * order. An amount-only Tab has one meter, so this is `[cumulativeAmount]`.
-   * KIT-SHAPE: decimal strings (see above).
-   */
+  /** One cumulative count per meter; `[cumulativeAmount]` on an amount-only Tab. */
   quantities: AtomicAmount[];
   /** Unix seconds after which the voucher may not be billed; 0 for none. */
   notAfter: number;
-  /** 32 bytes the seller defines, hex. KIT-SHAPE: hex here, bytes in the kit. */
+  /** 32 bytes the seller defines, hex. */
   reference: string;
 }
 
 /** A voucher signed by the Tab's voucher key (Ed25519 over `DEXTER:TALLY:1`). */
 export interface SignedVoucher {
   payload: VoucherPayload;
-  /** The key that signs this Tab's vouchers (the buyer operator's key). */
-  voucherKey: Uint8Array;
-  /** Ed25519 signature over the tally digest. */
+  /** The key that signs this Tab's vouchers, as an address (base58). */
+  voucherKey: TabAddress;
+  /** Ed25519 signature over the tally digest, 64 bytes. */
   signature: Uint8Array;
 }
 
-// ── Records the readers return ──────────────────────────────────────────
+// ── The kit's records (tab-state.ts, TABS-API.md) ───────────────────────
 
-/**
- * One meter of a price list: a unit priced as a fraction of base units.
- * KIT-SHAPE: field names. The generated `Meter` has `id`; the price and
- * maximum field names are assumed.
- */
-export interface TabMeter {
+/** One meter's price without its id, as the Tab's tally book holds it (the generated `MeterPrice`). */
+export interface TabMeterPrice {
+  numerator: bigint;
+  denominator: bigint;
+  maxUnits: bigint;
+}
+
+/** A price-list meter (the generated `Meter`). */
+export interface TabMeter extends TabMeterPrice {
   id: Uint8Array;
-  priceNumerator: bigint;
-  priceDenominator: bigint;
-  maxQuantity: bigint;
 }
 
 /**
- * The kit's `TabState` (from `readTab`). x402 names it `AccountTabState`
- * because x402's own `TabState` (the buyer handle's state in human units)
- * keeps its name; x402 never exports this type under the kit's name.
- *
- * KIT-SHAPE: every field name past the four kept ones (`isOpen`, `spent`,
- * `remaining`, `expiresInSec`). Part 2 lists the facts; the ruling adds the
- * voucher key's status and the last moment a held voucher can be billed.
+ * The kit's `TabState` (from `readTab`), as in `tab-state.ts`. x402 names it
+ * `AccountTabState` because x402's own `TabState` (the buyer handle's state in
+ * human units) keeps its name; x402 never exports this type.
  */
 export interface AccountTabState {
-  /** The Tab's address. */
-  address: TabAddress;
+  /** The Tab's address: x402's `channelId`. */
+  channelId: TabAddress;
+  tallyBook: TabAddress;
+  /** Whether a voucher can bill now. */
   isOpen: boolean;
-  /** The captured total, base units. */
+  /** What the Tab's bills have captured. */
   spent: bigint;
   remaining: bigint;
   expiresInSec: number;
-  /** Unix seconds. */
-  expiresAt: bigint;
-  /** Unix seconds a requested close takes effect, if any. */
-  closeAt: bigint | null;
-  finalBilled: boolean;
-  /** The Tab's cap, base units. */
   cap: bigint;
-  /** The seller's principal. */
+  expiresAt: bigint;
+  /** When a close takes effect; 0n for none. */
+  closeAt: bigint;
+  finalBilled: boolean;
+  voucherKey: TabAddress;
+  voucherKeyStatus: VoucherKeyStatus;
+  /** The last second a voucher signed by `voucherKey` can still be billed (the Tab's expiry at the latest). */
+  billableUntil: bigint;
+  /** For a `stopping` key, the highest voucher price that still bills. Always undefined until lane 6. */
+  billableUpToAmount?: bigint;
+  closeRequested: boolean;
+  closeMark: bigint;
+  /** The first second anyone may send `end_running_tab`; 0n when the Tab ended by its final bill. */
+  endSendableAt: bigint;
+  buyer: TabAddress;
+  permission: TabAddress;
+  operator: TabAddress;
+  order: bigint;
+  openedAt: bigint;
   seller: TabAddress;
   payee: TabAddress;
+  sellerFeeBps: number;
   offer: TabAddress;
   offerVersion: number;
-  /** The Tab's price list, in the list's order. */
-  prices: readonly TabMeter[];
-  tariffHash: Uint8Array;
-  /** The billed tally: its quantities, its price and its sequence number. */
-  frontier: { quantities: readonly bigint[]; price: bigint; sequenceNumber: number };
-  /** The key whose vouchers this Tab counts. */
-  voucherKey: Uint8Array;
-  voucherKeyStatus: VoucherKeyStatus;
-  /**
-   * Unix seconds: the last moment a voucher signed by `voucherKey` can still
-   * be billed, by the program's rule. Null while the key is live with no
-   * stop in sight.
-   */
-  lastBillableAt: bigint | null;
   billingAuthority: TabAddress;
+  genesisHash: Uint8Array;
+  tariffHash: Uint8Array;
+  prices: readonly TabMeterPrice[];
+  frontier: { quantities: readonly bigint[]; price: bigint; sequenceNumber: bigint };
+  segment: number;
+  /** The generated `CycleTerms`; opaque to x402. */
+  cycle: object;
   payWithinSeconds: number;
   lateWindowSeconds: number;
-  /** The seller's fee rate on this Tab, basis points. */
-  sellerFeeBps: number;
+  graceSeconds: number;
+  /** The Tab's effective tail: the most it lets go unbilled past a stop. */
+  tail: bigint;
+  /** Cluster time of the read. */
+  readAt: bigint;
 }
 
 /**
- * The standing offer, its sealed price list and its billing authority.
- * KIT-SHAPE: field names past those Part 2 lists by meaning.
+ * The standing offer, its sealed price list and its billing authority, with
+ * the names TABS-API.md records for `readTabOffer` (adopted from x402).
+ * KIT-SHAPE: `readTabOffer` is not in the kit source yet; `hash` and `terms`
+ * (the generated `OfferTerms`) are opaque here.
  */
 export interface TabOfferRecord {
   address: TabAddress;
   seller: TabAddress;
-  id: bigint;
+  /** The offer's 32-byte id. */
+  id: Uint8Array;
   version: number;
+  hash: Uint8Array;
   expiresAt: bigint;
   paused: boolean;
+  terms: object;
   priceList: {
     address: TabAddress;
     meters: readonly TabMeter[];
     tariffHash: Uint8Array;
     keepUntil: bigint;
+    longestOrder: bigint;
   };
-  billingAuthority: { address: TabAddress; key: TabAddress; generation: number };
-  /** The seller's fee rate, basis points (from its seller-rate record). */
+  billingAuthority: { address: TabAddress; key: TabAddress; generation: bigint };
   sellerFeeBps: number;
-  /** Smallest and largest cap a buyer may commit, base units. */
   minimumCap: bigint;
   maximumCap: bigint;
-  /** Shortest and longest life a buyer may commit, seconds. */
   minimumLifeSeconds: number;
   maximumLifeSeconds: number;
 }
 
 // ── The buyer's commit ──────────────────────────────────────────────────
 
-/** The lender side of a Tab paid on credit. Opaque to x402. KIT-SHAPE. */
+/** The lender side of a Tab paid on credit. Opaque to x402. */
 export type TabLender = object;
 
 /** Paying from the buyer's own cash (the default) or on a named lender's line. */
@@ -200,25 +242,37 @@ export interface PrepareOpenTabInput {
   offer: TabAddress;
   cap: bigint;
   expiresAt: bigint;
-  /** Ruled: defaults to `'own'`; replaces the proposal's `lender` input. */
-  funding: TabFunding;
-  /** KIT-SHAPE: optional; the kit is assumed to default to an in-memory store. */
-  numbers?: TabNumberStore;
+  /** `'own'` when omitted. */
+  funding?: TabFunding;
+  /** Required and durable. */
+  numbers: TabNumberStore;
   payer: TabSigner;
 }
 
-/** The lines the buyer's approval screen shows (ruled: the SDK's lines). */
+/** The text the buyer's approval screen shows (the kit's `TabReview`). */
 export interface TabOpenReview {
-  /** KIT-SHAPE: plain lines (cap, expiry, the seller's rate, the hold line). */
+  cap: string;
+  expiry: string;
+  sellerRate: string;
+  hold: string;
   lines: readonly string[];
+}
+
+/**
+ * One step of the buyer's setup (the kit's `TabSetupStep`, accepted by CREDIT
+ * SEAT 2). KIT-SHAPE: the type of `step` (assumed a short string id).
+ */
+export interface TabSetupStep {
+  step: string;
+  /** What the step does, in words a person can act on. */
+  statement: string;
+  instructions: readonly TabInstruction[];
 }
 
 export interface PreparedOpenTab {
   status: 'prepared';
-  /**
-   * KIT-SHAPE: one transaction's instructions (Part 2). Finding 2 (A18) may
-   * turn this into several transactions with grow steps first.
-   */
+  /** Transactions to land first, in order (a long price list grows the tally book first). */
+  before?: readonly (readonly TabInstruction[])[];
   instructions: readonly TabInstruction[];
   tab: TabAddress;
   tallyBook: TabAddress;
@@ -233,23 +287,19 @@ export interface RecordedOpenTab {
   tab: TabAddress;
 }
 
-/**
- * Ruled: when the buyer's own line does not exist yet, the answer is a typed
- * "needs setup" with the steps, never an error about a missing facility.
- * KIT-SHAPE: the status string and the step shape.
- */
+/** The buyer's own line does not exist yet: the steps, never an error about a facility. */
 export interface OpenTabNeedsSetup {
   status: 'needs-setup';
-  steps: readonly { kind: string; description: string }[];
+  steps: readonly TabSetupStep[];
 }
 
 export type OpenTabPreparation = PreparedOpenTab | RecordedOpenTab | OpenTabNeedsSetup;
 
-// ── Billing and the end ─────────────────────────────────────────────────
+// ── Billing, the end and the closes ─────────────────────────────────────
 
 export interface PrepareBillTabInput {
   tab: TabAddress;
-  voucher: SignedVoucher;
+  voucher: KitSignedVoucher;
   billingKey: TabSigner;
   payer: TabSigner;
   /** The seller's close: the Tab ends with this bill. */
@@ -259,83 +309,109 @@ export interface PrepareBillTabInput {
 
 export interface PreparedTabBill {
   instructions: readonly TabInstruction[];
-  /** KIT-SHAPE: `segment` is an address, `price` and `increase` base units. */
-  step: { segment: TabAddress; price: bigint; increase: bigint };
+  /** `segment` is the segment's number. */
+  step: { segment: number; price: bigint; increase: bigint };
   tab: TabAddress;
 }
 
-/** KIT-SHAPE: Part 2 does not name `prepareEndTab`'s return; assumed instructions. */
 export interface PreparedTabStep {
   instructions: readonly TabInstruction[];
 }
 
+/** Who asks to close (the kit's `TabCloseRequester`). */
+export type TabCloseRequester = { operator: TabSigner } | { owner: TabSigner } | { passkey: object };
+
+/** The kit's `PreparedRequestTabClose` (tab-api.ts). */
+export type PreparedRequestTabClose =
+  | { status: 'prepared'; path: 'operator' | 'owner'; instructions: readonly TabInstruction[]; closeAt: bigint; closeMark: bigint; tab: AccountTabState }
+  | { status: 'approval'; path: 'passkey'; preparation: object; closeAt: bigint; closeMark: bigint; tab: AccountTabState }
+  | { status: 'requested'; closeAt: bigint; closeMark: bigint; tab: AccountTabState };
+
 // ── The kit surface x402 calls ──────────────────────────────────────────
 
+/** `@dexterai/account/tabs` as the kit exports it (bigint vouchers). */
 export interface AccountTabsKit {
-  /**
-   * The one fixed meter id every amount-only price list uses (ruled: one
-   * documented id, exported by the kit). KIT-SHAPE: the constant's name.
-   */
-  readonly AMOUNT_ONLY_METER_ID: Uint8Array;
+  readonly TAB_AMOUNT_METER_ID: Uint8Array;
+  readonly TAB_AMOUNT_METER: Readonly<TabMeter>;
+  /** Whether a Tab (or an offer's price list) is amount-only, by its tariff hash. */
+  isAmountOnlyTab(tab: { tariffHash: Uint8Array }): boolean;
 
-  readTab(rpc: TabsRpc, tab: TabAddress): Promise<AccountTabState>;
+  /** `undefined` when no Tab is there (never committed, or closed after it ended). */
+  readTab(rpc: TabsRpc, tab: TabAddress, options?: { abortSignal?: AbortSignal }): Promise<AccountTabState | undefined>;
+  /** KIT-SHAPE: not in the kit source yet (Part 2); assumed to throw a coded refusal when no offer is there. */
   readTabOffer(rpc: TabsRpc, offer: TabAddress): Promise<TabOfferRecord>;
-  /** `'recorded'` once the frontier is at or past the voucher. Settles a lost reply. */
-  readTabBill(rpc: TabsRpc, tab: TabAddress, voucher: SignedVoucher): Promise<'recorded' | 'unobserved'>;
-  /**
-   * Refuses a Tab that is not this seller's or not under its offer.
-   * KIT-SHAPE: throws on refusal; `billingAuthority` treated as optional.
-   */
+  /** KIT-SHAPE: not in the kit source yet (Part 2's signature). `'recorded'` once the frontier covers the voucher. */
+  readTabBill(rpc: TabsRpc, tab: TabAddress, voucher: KitSignedVoucher): Promise<'recorded' | 'unobserved'>;
+  /** Throws a coded refusal; `billingAuthority`, if given, must equal the Tab's. */
   checkTabForSeller(
     state: AccountTabState,
     expected: { seller: TabAddress; offer: TabAddress; billingAuthority?: TabAddress },
   ): void;
 
-  /**
-   * Signs the next tally. Given `cumulativeAmount` on an amount-only Tab, the
-   * kit fills `quantities` with `[cumulativeAmount]`.
-   * KIT-SHAPE: async (a signer signs asynchronously); takes either form.
-   */
+  /** Give `cumulativeAmount` (amount-only Tab) or `quantities`, never both. */
   signTabVoucher(input: {
     tab: AccountTabState;
     signer: TabSigner;
-    cumulativeAmount: bigint;
-    sequenceNumber: number;
+    quantities?: readonly bigint[];
+    cumulativeAmount?: bigint;
+    sequenceNumber: bigint;
     notAfter?: bigint;
     reference?: Uint8Array;
-  }): Promise<SignedVoucher>;
-
-  /**
-   * Checks the signature, the key, the forward rule against the chain's
-   * frontier and `lastAccepted`, quantities, the cap, `notAfter`, the
-   * sequence, and (ruled) refuses a voucher from a key past its last billable
-   * moment. KIT-SHAPE: throws an `Error` carrying a string `code` on refusal.
-   */
+  }): Promise<KitSignedVoucher>;
+  /** Async (WebCrypto Ed25519). `now`: cluster seconds, the wall clock by default. */
   verifyTabVoucher(
     tab: AccountTabState,
-    voucher: SignedVoucher,
-    lastAccepted?: SignedVoucher,
-  ): { cumulativeAmount: bigint; increment: bigint };
+    voucher: KitSignedVoucher,
+    lastAccepted?: KitSignedVoucher,
+    now?: bigint,
+  ): Promise<{ cumulativeAmount: bigint; increment: bigint }>;
 
   prepareOpenTab(rpc: TabsRpc, input: PrepareOpenTabInput): Promise<OpenTabPreparation>;
   prepareBillTab(rpc: TabsRpc, input: PrepareBillTabInput): Promise<PreparedTabBill>;
-  /** Anyone may send it after expiry, once a close took effect, or when the limit is used. */
+  /** Call once `readTab` reports `endSendableAt` reached. */
   prepareEndTab(rpc: TabsRpc, input: { tab: TabAddress; payer: TabSigner }): Promise<PreparedTabStep>;
+  /**
+   * The closes of an ended Tab, in order; every deposit returns to its payer.
+   * KIT-SHAPE: the return as `{ instructions }` steps, and empty while no step
+   * can apply yet (TABS-API says each step "does nothing while its conditions
+   * fail").
+   */
+  prepareCloseTab(rpc: TabsRpc, input: { tab: TabAddress; payer: TabSigner }): Promise<readonly PreparedTabStep[]>;
+  /**
+   * The buyer's on-chain close request (`request_tab_close`). Declared for a
+   * later kit version and UNUSED by x402: the instruction exists only on
+   * `wip/buyer-close-20261130`, not on integration or any served validator.
+   * KIT-SHAPE: the input as `tab-api.ts` declares it.
+   */
+  prepareRequestTabClose?(input: {
+    rpc: TabsRpc;
+    tab: TabAddress;
+    feePayer: TabSigner;
+    by: TabCloseRequester;
+    abortSignal?: AbortSignal;
+  }): Promise<PreparedRequestTabClose>;
+
+  /**
+   * The ready sender (CREDIT SEAT 2: nobody writes one): lands a prepared
+   * transaction with the given fee payer and resolves with its signature once
+   * confirmed. KIT-SHAPE: the name `createTabSender` and its `{ rpc, feePayer }`
+   * input.
+   */
+  createTabSender(input: { rpc: TabsRpc; feePayer: TabSigner }): TabTransactionSender;
 }
 
 // ── Sending ─────────────────────────────────────────────────────────────
 
-/** What a transaction x402 lands does, for logs and for the sender's policy. */
-export type TabTransactionPurpose = 'open-tab' | 'bill-tab' | 'final-bill' | 'end-tab';
+/** What a transaction x402 lands does, for logs and the sender's policy. */
+export type TabTransactionPurpose = 'open-tab' | 'bill-tab' | 'final-bill' | 'end-tab' | 'close-tab';
 
 /**
- * Lands one transaction and resolves with its signature once confirmed.
- *
- * The kit prepares instructions and never signs or sends; the signers it was
- * given are embedded in the instructions. The caller owns sending (blockhash,
- * priority fee, retries, confirmation), so x402 takes it as this one function.
- * A thrown error means "not known to have landed": x402 then reads the chain
- * (`readTabBill`) before treating a bill as unsent.
+ * Lands one transaction and resolves with its signature once confirmed. The
+ * kit never signs or sends; the signers it was given are embedded in the
+ * instructions. The kit's `createTabSender({ rpc, feePayer })` is the sender
+ * x402 uses when the caller passes none. A thrown error means "not known to
+ * have landed": x402 then reads the chain (`readTabBill`) before treating a
+ * bill as unsent.
  */
 export type TabTransactionSender = (transaction: {
   rpc: TabsRpc;
@@ -343,6 +419,126 @@ export type TabTransactionSender = (transaction: {
   feePayer: TabSigner;
   purpose: TabTransactionPurpose;
 }) => Promise<string>;
+
+// ── Conversion between x402's wire voucher and the kit's ────────────────
+
+const CANONICAL_ATOMIC = /^(0|[1-9][0-9]*)$/;
+
+function atomicToBigint(value: string, field: string): bigint {
+  if (typeof value !== 'string' || !CANONICAL_ATOMIC.test(value)) {
+    throw Object.assign(new Error(`voucher ${field} must be a canonical atomic amount`), { code: 'TAB_VOUCHER_WIRE' });
+  }
+  return BigInt(value);
+}
+
+function bigintToSafeNumber(value: bigint, field: string): number {
+  if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw Object.assign(new Error(`voucher ${field} is outside the safe integer range`), { code: 'TAB_VOUCHER_WIRE' });
+  }
+  return Number(value);
+}
+
+function hexToBytes32(hex: string): Uint8Array {
+  if (typeof hex !== 'string' || !/^[0-9a-f]{64}$/.test(hex)) {
+    throw Object.assign(new Error('voucher reference must be 32 bytes of lowercase hex'), { code: 'TAB_VOUCHER_WIRE' });
+  }
+  return Uint8Array.from(hex.match(/../g)!, (byte) => parseInt(byte, 16));
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let out = '';
+  for (const byte of bytes) out += byte.toString(16).padStart(2, '0');
+  return out;
+}
+
+/** x402 wire voucher to the kit's. */
+export function toKitVoucher(voucher: SignedVoucher): KitSignedVoucher {
+  const p = voucher.payload;
+  return {
+    payload: {
+      channelId: p.channelId,
+      cumulativeAmount: atomicToBigint(p.cumulativeAmount, 'cumulativeAmount'),
+      sequenceNumber: BigInt(p.sequenceNumber),
+      quantities: p.quantities.map((q) => atomicToBigint(q, 'quantities')),
+      notAfter: BigInt(p.notAfter),
+      reference: hexToBytes32(p.reference),
+    },
+    voucherKey: voucher.voucherKey,
+    signature: Uint8Array.from(voucher.signature),
+  };
+}
+
+/** The kit's voucher to x402's wire voucher. */
+export function fromKitVoucher(voucher: KitSignedVoucher): SignedVoucher {
+  const p = voucher.payload;
+  return {
+    payload: {
+      channelId: p.channelId,
+      cumulativeAmount: p.cumulativeAmount.toString(),
+      sequenceNumber: bigintToSafeNumber(p.sequenceNumber, 'sequenceNumber'),
+      quantities: p.quantities.map((q) => q.toString()),
+      notAfter: bigintToSafeNumber(p.notAfter, 'notAfter'),
+      reference: bytesToHex(p.reference),
+    },
+    voucherKey: voucher.voucherKey,
+    signature: Uint8Array.from(voucher.signature),
+  };
+}
+
+/** The 32 public-key bytes of an address (what the deprecated `sessionPublicKey` returns). */
+export function addressBytes(address: TabAddress): Uint8Array {
+  const bytes = bs58.decode(address);
+  if (bytes.length !== 32) throw new Error(`not a 32-byte address: ${address}`);
+  return bytes;
+}
+
+/**
+ * The kit as x402 calls it: the same functions, with vouchers in x402's wire
+ * form. The only place the two voucher forms meet.
+ */
+export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVoucher' | 'verifyTabVoucher' | 'prepareBillTab'> {
+  readTabBill(rpc: TabsRpc, tab: TabAddress, voucher: SignedVoucher): Promise<'recorded' | 'unobserved'>;
+  signTabVoucher(input: {
+    tab: AccountTabState;
+    signer: TabSigner;
+    cumulativeAmount: bigint;
+    sequenceNumber: number;
+  }): Promise<SignedVoucher>;
+  verifyTabVoucher(
+    tab: AccountTabState,
+    voucher: SignedVoucher,
+    lastAccepted?: SignedVoucher,
+  ): Promise<{ cumulativeAmount: bigint; increment: bigint }>;
+  prepareBillTab(rpc: TabsRpc, input: Omit<PrepareBillTabInput, 'voucher'> & { voucher: SignedVoucher }): Promise<PreparedTabBill>;
+}
+
+function adapt(kit: AccountTabsKit): TabsKit {
+  return {
+    TAB_AMOUNT_METER_ID: kit.TAB_AMOUNT_METER_ID,
+    TAB_AMOUNT_METER: kit.TAB_AMOUNT_METER,
+    isAmountOnlyTab: (tab) => kit.isAmountOnlyTab(tab),
+    readTab: (rpc, tab, options) => kit.readTab(rpc, tab, options),
+    readTabOffer: (rpc, offer) => kit.readTabOffer(rpc, offer),
+    readTabBill: (rpc, tab, voucher) => kit.readTabBill(rpc, tab, toKitVoucher(voucher)),
+    checkTabForSeller: (state, expected) => kit.checkTabForSeller(state, expected),
+    signTabVoucher: async (input) => fromKitVoucher(await kit.signTabVoucher({
+      tab: input.tab,
+      signer: input.signer,
+      cumulativeAmount: input.cumulativeAmount,
+      sequenceNumber: BigInt(input.sequenceNumber),
+    })),
+    verifyTabVoucher: (tab, voucher, lastAccepted) => kit.verifyTabVoucher(
+      tab,
+      toKitVoucher(voucher),
+      lastAccepted ? toKitVoucher(lastAccepted) : undefined,
+    ),
+    prepareOpenTab: (rpc, input) => kit.prepareOpenTab(rpc, input),
+    prepareBillTab: (rpc, input) => kit.prepareBillTab(rpc, { ...input, voucher: toKitVoucher(input.voucher) }),
+    prepareEndTab: (rpc, input) => kit.prepareEndTab(rpc, input),
+    prepareCloseTab: (rpc, input) => kit.prepareCloseTab(rpc, input),
+    createTabSender: (input) => kit.createTabSender(input),
+  };
+}
 
 // ── Loading ─────────────────────────────────────────────────────────────
 
@@ -362,23 +558,21 @@ export class AccountTabsUnavailableError extends Error {
 }
 
 let injectedKit: AccountTabsKit | null = null;
-let loadedKit: Promise<AccountTabsKit> | null = null;
+let loadedKit: Promise<TabsKit> | null = null;
 
 /**
  * The one place x402 loads `@dexterai/account/tabs`. The specifier is held in
  * a variable so neither TypeScript nor the bundler resolves the optional peer
  * at build time.
  */
-export function loadAccountTabs(): Promise<AccountTabsKit> {
-  if (injectedKit) return Promise.resolve(injectedKit);
+export function loadAccountTabs(): Promise<TabsKit> {
+  if (injectedKit) return Promise.resolve(adapt(injectedKit));
   if (!loadedKit) {
     const specifier: string = ACCOUNT_TABS_MODULE;
-    loadedKit = (import(/* @vite-ignore */ specifier) as Promise<AccountTabsKit>).catch(
-      (error: unknown) => {
-        loadedKit = null;
-        throw new AccountTabsUnavailableError(error);
-      },
-    );
+    loadedKit = (import(/* @vite-ignore */ specifier) as Promise<AccountTabsKit>).then(adapt, (error: unknown) => {
+      loadedKit = null;
+      throw new AccountTabsUnavailableError(error);
+    });
   }
   return loadedKit;
 }
@@ -392,34 +586,7 @@ export function setAccountTabsKitForTests(kit: AccountTabsKit | null): void {
   loadedKit = null;
 }
 
-// ── Small helpers shared by the buyer and the seller ────────────────────
-
-export function sameBytes(left: Uint8Array, right: Uint8Array): boolean {
-  if (left.length !== right.length) return false;
-  let difference = 0;
-  for (let index = 0; index < left.length; index += 1) {
-    difference |= left[index] ^ right[index];
-  }
-  return difference === 0;
-}
-
-/**
- * True when a price list is the amount-only list: one meter, the kit's fixed
- * amount-only id, one base unit at price 1/1. x402's vouchers are amounts,
- * so these are the Tabs x402 opens and serves.
- */
-export function isAmountOnlyPriceList(
-  kit: Pick<AccountTabsKit, 'AMOUNT_ONLY_METER_ID'>,
-  meters: readonly TabMeter[],
-): boolean {
-  if (meters.length !== 1) return false;
-  const [meter] = meters;
-  return sameBytes(meter.id, kit.AMOUNT_ONLY_METER_ID)
-    && meter.priceNumerator === 1n
-    && meter.priceDenominator === 1n;
-}
-
-/** The string `code` a kit refusal carries, if any. */
+/** The string `code` a kit refusal carries (the kit's refusals set `code` equal to the message). */
 export function kitRefusalCode(error: unknown): string | undefined {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === 'string' ? code : undefined;

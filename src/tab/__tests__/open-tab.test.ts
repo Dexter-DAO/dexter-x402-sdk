@@ -15,15 +15,17 @@ import {
 } from '../types';
 import {
   AccountTabsUnavailableError,
-  isAmountOnlyPriceList,
+  addressBytes,
+  fromKitVoucher,
   loadAccountTabs,
   setAccountTabsKitForTests,
+  toKitVoucher,
 } from '../account-tabs';
 import { deserializeSignedVoucher } from '../voucher-codec';
 import {
-  AMOUNT_ONLY_METER_ID,
-  amountOnlyMeters,
+  TAB_AMOUNT_METER_ID,
   createFakeKit,
+  fakeNumbers,
   fakeSigner,
   randomAddress,
   uninstallFakeKit,
@@ -51,6 +53,7 @@ function options(overrides: Partial<OpenTabOptions> = {}): OpenTabOptions {
     account: { principal: randomAddress(), operator: randomAddress(), mandate: randomAddress(), operatorKey: fakeSigner() },
     rpc: {},
     send: fake.send,
+    numbers: fakeNumbers(),
     network: 'solana:mainnet',
     seller,
     offer,
@@ -70,12 +73,20 @@ describe('loading @dexterai/account/tabs', () => {
     await expect(openTab(options())).rejects.toBeInstanceOf(AccountTabsUnavailableError);
   });
 
-  it('recognizes only the amount-only price list (the kit\'s fixed meter id at 1/1)', () => {
-    const kit = { AMOUNT_ONLY_METER_ID };
-    expect(isAmountOnlyPriceList(kit, amountOnlyMeters())).toBe(true);
-    expect(isAmountOnlyPriceList(kit, [{ ...amountOnlyMeters()[0], priceNumerator: 2n }])).toBe(false);
-    expect(isAmountOnlyPriceList(kit, [{ ...amountOnlyMeters()[0], id: new Uint8Array(16) }])).toBe(false);
-    expect(isAmountOnlyPriceList(kit, [...amountOnlyMeters(), ...amountOnlyMeters()])).toBe(false);
+  it('names the amount meter as ruled: 32 bytes, DEXTER:TAB-AMOUNT:1 zero-padded', () => {
+    expect(TAB_AMOUNT_METER_ID).toHaveLength(32);
+    expect(Buffer.from(TAB_AMOUNT_METER_ID).toString('latin1')).toBe('DEXTER:TAB-AMOUNT:1'.padEnd(32, '\0'));
+  });
+
+  it('converts once between the kit\'s bigint voucher and the x402 wire voucher', async () => {
+    const tab = await openTab(options());
+    const wire = await tab.signNextVoucher('4000');
+    const kitForm = toKitVoucher(wire);
+    expect(kitForm.payload).toMatchObject({ cumulativeAmount: 4000n, sequenceNumber: 1n, quantities: [4000n], notAfter: 0n });
+    expect(kitForm.payload.reference).toHaveLength(32);
+    expect(kitForm.voucherKey).toBe(wire.voucherKey);
+    expect(fromKitVoucher(kitForm)).toEqual(wire);
+    expect(addressBytes(wire.voucherKey)).toHaveLength(32);
   });
 });
 
@@ -85,6 +96,7 @@ describe('openTab', () => {
     const tab = await openTab(opts);
     const commit = fake.calls.find((c) => c.method === 'prepareOpenTab')!.input as any;
     expect(commit.funding).toBe('own');
+    expect(commit.numbers).toBe(opts.numbers); // the caller's durable store, never a default
     expect(commit.offer).toBe(offer);
     expect(commit.cap).toBe(50_000n);
     expect(commit.principal).toBe(opts.account.principal);
@@ -98,6 +110,22 @@ describe('openTab', () => {
     expect(tab.voucherVersion).toBe(1);
     expect(tab.state).toMatchObject({ isOpen: true, spent: '0', remaining: '0.05' });
     expect(tab.state.expiresInSec).toBeGreaterThan(3500);
+  });
+
+  it('requires a durable order-number store and never defaults one', async () => {
+    const opts = options();
+    delete (opts as Partial<OpenTabOptions>).numbers;
+    await expect(openTab(opts)).rejects.toThrow(/durable order-number store/);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  it('without send, lands the commit through the kit\'s ready sender for (rpc, feePayer)', async () => {
+    const opts = options();
+    delete (opts as Partial<OpenTabOptions>).send;
+    await openTab(opts);
+    expect(fake.senders).toHaveLength(1);
+    expect(fake.senders[0].feePayer).toBe(opts.account.operatorKey);
+    expect(fake.sent.map((t) => t.purpose)).toEqual(['open-tab']);
   });
 
   it('passes an explicit lender through as the other funding case', async () => {
@@ -117,6 +145,11 @@ describe('openTab', () => {
     expect((error as TabNeedsSetupError).code).toBe('tab_needs_setup');
     expect((error as TabNeedsSetupError).setup.status).toBe('needs-setup');
     expect((error as TabNeedsSetupError).setup.steps).toHaveLength(1);
+    expect((error as TabNeedsSetupError).steps[0].statement).toBe('Open your own spending line in the Dexter app');
+    // A person can act on the message: it says what to do and that nothing was charged.
+    expect((error as Error).message).toContain('1. Open your own spending line in the Dexter app');
+    expect((error as Error).message).toMatch(/then open the Tab again/);
+    expect((error as Error).message).toMatch(/Nothing was charged or sent/);
     expect((error as Error).message).not.toMatch(/facility|lender/i);
     expect(fake.sent).toHaveLength(0);
   });
@@ -124,9 +157,10 @@ describe('openTab', () => {
   it('refuses an offer that is not this seller\'s, is paused, or is not amount-only, before anything is prepared', async () => {
     const other = fake.addOffer(randomAddress());
     await expect(openTab(options({ offer: other }))).rejects.toMatchObject({ reason: 'wrong_seller' });
-    const paused = fake.addOffer(seller, amountOnlyMeters(), true);
+    const paused = fake.addOffer(seller, undefined, true);
     await expect(openTab(options({ offer: paused }))).rejects.toMatchObject({ reason: 'paused' });
-    const perRequest = fake.addOffer(seller, [{ id: new Uint8Array(16).fill(5), priceNumerator: 10n, priceDenominator: 1n, maxQuantity: 100n }]);
+    // isAmountOnlyTab compares the tariff hash; any other list is refused.
+    const perRequest = fake.addOffer(seller, new Uint8Array(32).fill(7));
     const error = await openTab(options({ offer: perRequest })).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(TabOfferNotUsableError);
     expect((error as TabOfferNotUsableError).reason).toBe('not_amount_only');
@@ -149,10 +183,11 @@ describe('signNextVoucher', () => {
     expect(first.payload).toMatchObject({ channelId: tab.channelId, cumulativeAmount: '4000', sequenceNumber: 1, quantities: ['4000'] });
     expect(second.payload).toMatchObject({ cumulativeAmount: '10000', sequenceNumber: 2, quantities: ['10000'] });
     // Signed by the operator key: the same key on every Tab that operator opens.
-    expect(Buffer.from(second.voucherKey)).toEqual(Buffer.from((opts.account.operatorKey as ReturnType<typeof fakeSigner>).publicKey));
+    expect(second.voucherKey).toBe(opts.account.operatorKey.address);
     // The seller's verifier accepts it against the Tab on chain.
-    const state = await fake.kit.readTab({}, tab.channelId);
-    expect(fake.kit.verifyTabVoucher(state, second, first)).toMatchObject({ cumulativeAmount: 10_000n });
+    const state = (await fake.kit.readTab({}, tab.channelId))!;
+    await expect(fake.kit.verifyTabVoucher(state, toKitVoucher(second), toKitVoucher(first))).resolves
+      .toMatchObject({ cumulativeAmount: 10_000n });
     expect(tab.state.spent).toBe('0.01');
   });
 
@@ -170,7 +205,7 @@ describe('signNextVoucher', () => {
   it('refuses a voucher the kit returns for a different amount (accounting identity)', async () => {
     const tab = await openTab(options());
     const real = fake.kit.signTabVoucher;
-    fake.kit.signTabVoucher = async (input) => real({ ...input, cumulativeAmount: input.cumulativeAmount + 1n });
+    fake.kit.signTabVoucher = async (input) => real({ ...input, cumulativeAmount: input.cumulativeAmount! + 1n });
     await expect(tab.signNextVoucher('1000')).rejects.toThrow('tab_signer_returned_unexpected_voucher');
     expect(tab.state.spent).toBe('0');
   });
@@ -241,7 +276,11 @@ describe('close()', () => {
     const error = await tab.close().catch((e: unknown) => e);
     expect(error).toBeInstanceOf(TabCloseDeferredError);
     expect((error as TabCloseDeferredError).code).toBe('tab_close_deferred');
-    expect((error as Error).message).toMatch(/ends at its expiry/);
+    // It says the cap stays held until expiry, and gives the time.
+    const expiresAt = (error as TabCloseDeferredError).expiresAt;
+    expect((error as Error).message).toContain(
+      `Its cap stays held until the Tab expires at ${new Date(expiresAt * 1000).toISOString()}`,
+    );
     expect(tab.state.isOpen).toBe(true);
   });
 

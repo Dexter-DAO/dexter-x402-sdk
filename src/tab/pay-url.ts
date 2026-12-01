@@ -26,8 +26,8 @@ export interface PayUrlWithTabOptions {
   account: OpenTabOptions['account'];
   /** A `@solana/kit` RPC for the kit's reads. */
   rpc: OpenTabOptions['rpc'];
-  /** Lands the commit. See `TabTransactionSender`. */
-  send: OpenTabOptions['send'];
+  /** Lands the commit. Default: the kit's `createTabSender({ rpc, feePayer })`. */
+  send?: OpenTabOptions['send'];
   /** Max single-voucher spend (human units). Quotes above this are refused. */
   perUnitCap: HumanAmount;
   /** The cap of a Tab this call opens (human units). */
@@ -36,7 +36,8 @@ export interface PayUrlWithTabOptions {
   /** `'own'` (default) or `{ lender }`. Forwarded to openTab. */
   funding?: OpenTabOptions['funding'];
   feePayer?: OpenTabOptions['feePayer'];
-  numbers?: OpenTabOptions['numbers'];
+  /** Durable order-number store, forwarded to openTab (required; never in-memory). */
+  numbers: OpenTabOptions['numbers'];
   /**
    * Open-Tab registry keyed by seller principal. Pass the same Map across
    * calls to reuse one open Tab per seller. Newly opened Tabs are added.

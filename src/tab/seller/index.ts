@@ -32,8 +32,8 @@
  *     ...seller,
  *     rpc,            // a @solana/kit RPC
  *     billingKey,     // the seller's billing key signer
- *     feePayer,       // pays bill fees
- *     send,           // lands a prepared transaction, returns its signature
+ *     feePayer,       // pays bill and close fees
+ *     // send defaults to the kit's createTabSender({ rpc, feePayer })
  *     perUnit: '0.00003',
  *     network: 'solana:mainnet',
  *     ledger,
