@@ -1,14 +1,18 @@
 /**
  * Step-3a URL resolution: given ONLY a URL, discover the tab counterparty
- * from the resource's own standard x402 v2 402 challenge. The seller
- * pubkey always comes off the wire — never from the caller.
+ * and the seller's standing offer from the resource's own standard x402 v2
+ * 402 challenge. Both always come off the wire, never from the caller.
+ * Everything else about the offer (price list, limits, life, fee, billing
+ * authority) is read from chain with the kit's `readTabOffer`.
  */
 import { PublicKey } from '@solana/web3.js';
 import { parseV2Challenge } from '../payment/v2-challenge';
 
 export interface TabOffer {
-  /** Seller counterparty (base58) read from the challenge's payTo. */
+  /** Seller principal (base58) read from the challenge's payTo. */
   payTo: string;
+  /** The seller's standing offer address (base58), from the tab entry's `extra.offer`. */
+  offer: string;
   /** Atomic per-request amount the seller quoted (maxAmountRequired). */
   amountAtomic: string;
   asset: string;
@@ -16,7 +20,6 @@ export interface TabOffer {
   networkCaip2: string;
   /** Preserved verbatim from accepts[].extra for policy-aware callers. */
   voucherHeader?: string;
-  registrationEncoding?: string;
   termsVersion?: string;
   acceptanceRule?: string;
   resourceUrl?: string;
@@ -87,19 +90,32 @@ export async function resolveTabOffer(
       detail: `tab option payTo is not a valid Solana pubkey: "${tabOption.payTo}"`,
     };
   }
+  const offerAddress = tabOption.extra?.offer;
+  if (typeof offerAddress !== 'string') {
+    return {
+      kind: 'error',
+      detail: 'tab option carries no standing offer address (extra.offer); the seller runs a pre-Account Tab',
+    };
+  }
+  try {
+    new PublicKey(offerAddress);
+  } catch {
+    return {
+      kind: 'error',
+      detail: `tab option extra.offer is not a valid Solana address: "${offerAddress}"`,
+    };
+  }
 
   return {
     kind: 'offer',
     offer: {
       payTo: tabOption.payTo,
+      offer: offerAddress,
       amountAtomic: tabOption.amount,
       asset: tabOption.asset,
       networkCaip2: tabOption.network.caip2,
       ...(typeof tabOption.extra?.voucherHeader === 'string'
         ? { voucherHeader: tabOption.extra.voucherHeader }
-        : {}),
-      ...(typeof tabOption.extra?.registrationEncoding === 'string'
-        ? { registrationEncoding: tabOption.extra.registrationEncoding }
         : {}),
       ...(typeof tabOption.extra?.termsVersion === 'string'
         ? { termsVersion: tabOption.extra.termsVersion }

@@ -1,22 +1,18 @@
 /**
- * Durable per-channel seller ledger for OTS tab streaming.
+ * Durable per-channel seller ledger for Tab streaming. A channel is one Tab;
+ * its id is the Tab's address (canonical base58).
  *
  * Supersedes VoucherStore: it persists the latest accepted voucher AND the
- * one quantity the chain never sees — `deliveredCumulativeAtomic`, the
- * cumulative service the meter has actually delivered on this channel across
+ * one quantity the chain never sees, `deliveredCumulativeAtomic`: the
+ * cumulative service the meter has actually delivered on this Tab across
  * ALL requests. Monotonic, never reset. This is what closes the channel-reuse
  * metering leak: the meter budgets each request against
- * `signedCumulative − deliveredCumulative`, not the lifetime cumulative.
+ * `signedCumulative - deliveredCumulative`, not the lifetime cumulative.
  *
- * Shape mirrors the on-chain SessionRegistration money ledger
- * (spent / crystallized_cumulative / current_outstanding / last_locked_sequence)
- * that already ships in V6, via the optional `onChain` snapshot. That field is
- * RESERVED for the Step-4 lock/LockedClaim model (lock_voucher reads/writes
- * those on-chain) — the off-chain meter does not populate it today. Reserving
- * it here keeps the ledger forward-compatible without a later breaking change.
- *
- * The same durable state is the substrate resumeTab / stranded-tab recovery
- * needs (last voucher + delivered baseline per channel).
+ * Stored entries carry a version. Version 2 holds the Account voucher
+ * (`voucherKey`, `signature`, `quantities`, `notAfter`, `reference`); an entry
+ * written by an older SDK (a Vault-era voucher) is refused on read, never
+ * reinterpreted.
  *
  * Single-stream lease (multi-instance boundary): the per-channel `lease`
  * (tryAcquireLease/releaseLease) enforces ONE live stream per channel, the
@@ -34,6 +30,15 @@ import { randomUUID } from 'node:crypto';
 import { join, dirname } from 'node:path';
 
 import type { AtomicAmount, SignedVoucher } from '../types';
+import {
+  deserializeSignedVoucher,
+  isCanonicalAddress,
+  serializeSignedVoucher,
+  type SerializedSignedVoucher,
+} from '../voucher-codec';
+
+/** Version of a stored {@link SerializedEntry}. Bumped for the Account voucher. */
+export const CHANNEL_LEDGER_ENTRY_VERSION = 2 as const;
 
 /**
  * Per-channel async mutex. Serializes read-modify-write on one channel's ledger
@@ -46,20 +51,6 @@ export function withChannelLock<T>(channelId: string, fn: () => Promise<T>): Pro
   const run = prev.then(() => fn(), () => fn()); // run fn after prev settles, success or fail
   _channelLocks.set(channelId, run.then(() => undefined, () => undefined));
   return run;
-}
-
-/**
- * Read-through cache of the on-chain SessionRegistration money ledger.
- * RESERVED for Step 4 (lock_voucher / LockedClaim). Not populated by the
- * off-chain meter today. All amounts are atomic (base units) strings.
- */
-export interface OnChainLedgerSnapshot {
-  spentAtomic: AtomicAmount;
-  crystallizedCumulativeAtomic: AtomicAmount;
-  currentOutstandingAtomic: AtomicAmount;
-  lastLockedSequence: number;
-  /** Unix seconds when this snapshot was read from chain. */
-  fetchedAtUnixSec: number;
 }
 
 export interface ChannelLedgerEntry {
@@ -76,28 +67,20 @@ export interface ChannelLedgerEntry {
    */
   deliveredCumulativeAtomic: AtomicAmount;
   /**
-   * Delivered cumulative (atomic) that the seller has already crystallized into
-   * an on-chain LockedClaim via the keyless `/tab/lock` cadence (Step-4). The
-   * crystallization cadence fires when `deliveredCumulativeAtomic −
-   * lastCrystallizedCumulativeAtomic` crosses the configured threshold, then
-   * advances this on a successful lock so it can't double-fire. Treated as
-   * `'0'` when absent (older/bootstrap entries). Optional so
-   * pre-Step-4 ledger constructors remain valid without a breaking change.
+   * Last billed: the highest voucher cumulative (atomic) the seller has
+   * billed on chain with `bill_tally`. The billing cadence fires when
+   * `deliveredCumulativeAtomic - lastCrystallizedCumulativeAtomic` crosses
+   * the configured threshold and advances this once the bill lands, so the
+   * same span is never billed twice. Treated as `'0'` when absent. The name
+   * is kept from the Vault-era lock cadence.
    */
   lastCrystallizedCumulativeAtomic?: AtomicAmount;
   /**
-   * Gate-refused watermark (cadence spec §5 [A12]): the highest voucher
-   * cumulative (atomic) the facilitator's router gate REFUSED with
-   * `below_lock_cadence`. The crystallization cadence skips re-attempting
-   * any span at or below it — the facilitator's server-side engine already
-   * guarantees the protection cadence, so re-asking about the identical
-   * refused span on every delivery/close is a retry storm, not protection.
-   * A NEW signed voucher (higher cumulative) always re-attempts; a
-   * successful lock clears it. Absent on entries that were never refused.
+   * Kept for source compatibility. It recorded a facilitator gate's
+   * refusals; no facilitator takes part in a Tab any more, so nothing sets
+   * it and it stays unset.
    */
   gateRefusedCumulativeAtomic?: AtomicAmount;
-  /** RESERVED (Step 4): on-chain money ledger snapshot. Unset today. */
-  onChain?: OnChainLedgerSnapshot;
 }
 
 /**
@@ -199,10 +182,13 @@ export function normalizeLeaseTtlMs(ttlMs: number): number {
   return ttlMs;
 }
 
-/** @internal Enforce one key identity before any adapter lock or store access. */
+/**
+ * @internal Enforce one key identity before any adapter lock or store access:
+ * a channel id is a Tab's address, in its one canonical base58 spelling.
+ */
 export function assertCanonicalChannelId(channelId: string): void {
-  if (!/^[0-9a-f]{64}$/.test(channelId)) {
-    throw new Error('channelId must be canonical lowercase 64-character hex');
+  if (!isCanonicalAddress(channelId)) {
+    throw new Error('channelId must be a Tab address (canonical base58 of 32 bytes)');
   }
 }
 
@@ -331,29 +317,12 @@ export class InMemoryChannelLedger implements ChannelLedger {
 // share one wire shape with FileChannelLedger instead of forking their own.
 
 export interface SerializedEntry {
-  lastVoucher: {
-    payload: SignedVoucher['payload'];
-    sessionPublicKey: string;
-    sessionRegistration: string;
-    sessionSignature: string;
-  } | null;
+  /** Always {@link CHANNEL_LEDGER_ENTRY_VERSION}; older entries are refused. */
+  version: typeof CHANNEL_LEDGER_ENTRY_VERSION;
+  lastVoucher: SerializedSignedVoucher | null;
   deliveredCumulativeAtomic: AtomicAmount;
   lastCrystallizedCumulativeAtomic?: AtomicAmount;
   gateRefusedCumulativeAtomic?: AtomicAmount;
-  onChain?: OnChainLedgerSnapshot;
-}
-
-function bytesToHex(b: Uint8Array): string {
-  let out = '';
-  for (const x of b) out += x.toString(16).padStart(2, '0');
-  return out;
-}
-
-function hexToBytes(hex: string): Uint8Array {
-  if (hex.length % 2 !== 0) throw new Error(`hex length must be even, got ${hex.length}`);
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
-  return out;
 }
 
 export function serializeChannelLedgerEntry(entry: ChannelLedgerEntry): SerializedEntry {
@@ -366,35 +335,27 @@ export function deserializeChannelLedgerEntry(s: SerializedEntry): ChannelLedger
 
 function serialize(entry: ChannelLedgerEntry): SerializedEntry {
   return {
-    lastVoucher: entry.lastVoucher
-      ? {
-          payload: entry.lastVoucher.payload,
-          sessionPublicKey: bytesToHex(entry.lastVoucher.sessionPublicKey),
-          sessionRegistration: bytesToHex(entry.lastVoucher.sessionRegistration),
-          sessionSignature: bytesToHex(entry.lastVoucher.sessionSignature),
-        }
-      : null,
+    version: CHANNEL_LEDGER_ENTRY_VERSION,
+    lastVoucher: entry.lastVoucher ? serializeSignedVoucher(entry.lastVoucher) : null,
     deliveredCumulativeAtomic: entry.deliveredCumulativeAtomic,
     lastCrystallizedCumulativeAtomic: entry.lastCrystallizedCumulativeAtomic,
     gateRefusedCumulativeAtomic: entry.gateRefusedCumulativeAtomic,
-    onChain: entry.onChain,
   };
 }
 
 function deserialize(s: SerializedEntry): ChannelLedgerEntry {
+  if ((s as { version?: unknown })?.version !== CHANNEL_LEDGER_ENTRY_VERSION) {
+    throw new Error(
+      `channel ledger entry version ${String((s as { version?: unknown })?.version)} is not ` +
+        `${CHANNEL_LEDGER_ENTRY_VERSION}: it was written by a pre-Account SDK (a Vault-era voucher) ` +
+        'and cannot be read as an Account Tab entry',
+    );
+  }
   return {
-    lastVoucher: s.lastVoucher
-      ? {
-          payload: s.lastVoucher.payload,
-          sessionPublicKey: hexToBytes(s.lastVoucher.sessionPublicKey),
-          sessionRegistration: hexToBytes(s.lastVoucher.sessionRegistration),
-          sessionSignature: hexToBytes(s.lastVoucher.sessionSignature),
-        }
-      : null,
+    lastVoucher: s.lastVoucher ? deserializeSignedVoucher(s.lastVoucher) : null,
     deliveredCumulativeAtomic: s.deliveredCumulativeAtomic,
     lastCrystallizedCumulativeAtomic: s.lastCrystallizedCumulativeAtomic ?? '0',
     gateRefusedCumulativeAtomic: s.gateRefusedCumulativeAtomic,
-    onChain: s.onChain,
   };
 }
 

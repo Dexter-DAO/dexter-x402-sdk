@@ -6,9 +6,15 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 import { RedisChannelLedger, type RedisLikeClient } from '../redis-channel-ledger';
-import { ChannelLeaseLostError, type ChannelLedgerEntry, type ChannelLease } from '../channel-ledger';
+import {
+  ChannelLeaseLostError,
+  serializeChannelLedgerEntry,
+  type ChannelLedgerEntry,
+  type ChannelLease,
+} from '../channel-ledger';
+import { tabId } from './tab-ids';
 
-const CHANNEL = 'e'.repeat(64);
+const CHANNEL = tabId(0xe);
 
 /** In-memory fake honoring the exact Redis GET/EVAL scripts the ledger uses. */
 class FakeRedis implements RedisLikeClient {
@@ -95,10 +101,16 @@ class FakeRedis implements RedisLikeClient {
 function entry(cumulative: string): ChannelLedgerEntry {
   return {
     lastVoucher: {
-      payload: { channelId: CHANNEL, cumulativeAmount: cumulative, sequenceNumber: 3 },
-      sessionPublicKey: Uint8Array.from({ length: 32 }, (_, i) => i),
-      sessionRegistration: Uint8Array.from({ length: 188 }, (_, i) => (i * 7) % 256),
-      sessionSignature: Uint8Array.from({ length: 64 }, (_, i) => 255 - (i % 256)),
+      payload: {
+        channelId: CHANNEL,
+        cumulativeAmount: cumulative,
+        sequenceNumber: 3,
+        quantities: [cumulative],
+        notAfter: 0,
+        reference: 'ab'.repeat(32),
+      },
+      voucherKey: tabId(0x7),
+      signature: Uint8Array.from({ length: 64 }, (_, i) => 255 - (i % 256)),
     },
     deliveredCumulativeAtomic: cumulative,
     lastCrystallizedCumulativeAtomic: '0',
@@ -129,10 +141,8 @@ describe('RedisChannelLedger', () => {
     const got = await ledger.get(CHANNEL);
     expect(got).not.toBeNull();
     expect(got!.lastVoucher!.payload.cumulativeAmount).toBe('150000');
-    expect(got!.lastVoucher!.sessionPublicKey).toBeInstanceOf(Uint8Array);
-    expect(Array.from(got!.lastVoucher!.sessionPublicKey)).toEqual(
-      Array.from(Uint8Array.from({ length: 32 }, (_, i) => i)),
-    );
+    expect(got!.lastVoucher!.voucherKey).toBe(tabId(0x7));
+    expect(got!.lastVoucher!.signature).toBeInstanceOf(Uint8Array);
     expect(got!.deliveredCumulativeAtomic).toBe('150000');
   });
 
@@ -287,9 +297,9 @@ describe('RedisChannelLedger', () => {
     const ledger = new RedisChannelLedger(redis, {
       channelIdCutover: 'legacy-case-aliases-migrated-or-empty',
     });
-    await expect(ledger.get('E'.repeat(64))).rejects.toThrow(/canonical lowercase/);
+    await expect(ledger.get('E'.repeat(64))).rejects.toThrow(/canonical base58/);
     await expect(ledger.tryAcquireLease('E'.repeat(64), 5_000))
-      .rejects.toThrow(/canonical lowercase/);
+      .rejects.toThrow(/canonical base58/);
     expect(redis.store.size).toBe(0);
   });
 
@@ -310,15 +320,7 @@ describe('RedisChannelLedger', () => {
   });
 
   it('preserves the legacy ledger/lease namespace and waits on a raw old UUID lease', async () => {
-    const legacyEntry = JSON.stringify({
-      ...entry('41'),
-      lastVoucher: {
-        ...entry('41').lastVoucher,
-        sessionPublicKey: Buffer.from(entry('41').lastVoucher!.sessionPublicKey).toString('hex'),
-        sessionRegistration: Buffer.from(entry('41').lastVoucher!.sessionRegistration).toString('hex'),
-        sessionSignature: Buffer.from(entry('41').lastVoucher!.sessionSignature).toString('hex'),
-      },
-    });
+    const legacyEntry = JSON.stringify(serializeChannelLedgerEntry(entry('41')));
     redis.store.set(`tab:ledger:${CHANNEL}`, { value: legacyEntry, expiresAtMs: null });
     redis.store.set(`tab:lease:${CHANNEL}`, {
       value: 'old-sdk-raw-uuid-token',

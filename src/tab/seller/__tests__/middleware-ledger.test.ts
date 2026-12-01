@@ -1,35 +1,35 @@
 import { describe, it, expect } from 'vitest';
+import { tabId } from './tab-ids';
 import { tabMiddleware } from '../middleware';
 import { tabOrExactMiddleware } from '../dual';
 import { FileChannelLedger, InMemoryChannelLedger } from '../channel-ledger';
 import { RedisChannelLedger, type RedisLikeClient } from '../redis-channel-ledger';
-import { Connection } from '@solana/web3.js';
+import { fakeSigner, randomAddress } from '../../__tests__/fake-account-tabs';
 import { EventEmitter } from 'node:events';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const SELLER = '9xQeWvG816bUx9EPjHmaT23yvVM2ZWbrrpZb9PusVFin';
+const account = {
+  rpc: {},
+  offer: randomAddress(),
+  billingKey: fakeSigner(),
+  feePayer: fakeSigner(),
+  send: async () => 'unused',
+};
 
 describe('tabMiddleware ledger config', () => {
   const base = {
-    connection: new Connection('http://127.0.0.1:8899'),
+    ...account,
     sellerPubkey: SELLER,
     perUnit: '0.01' as const,
     network: 'solana:mainnet' as const,
-    settle: 'on-close' as const,
   };
 
   it('accepts a ChannelLedger and rejects a request with no voucher header (402) without touching the ledger', async () => {
     const ledger = new InMemoryChannelLedger();
-    const mw = tabMiddleware({
-      connection: new Connection('http://127.0.0.1:8899'),
-      sellerPubkey: SELLER,
-      perUnit: '0.01',
-      network: 'solana:mainnet',
-      settle: 'on-close',
-      ledger,
-    });
+    const mw = tabMiddleware({ ...base, ledger });
     let status = 0;
     let body: any;
     const req: any = { headers: {} };
@@ -40,7 +40,7 @@ describe('tabMiddleware ledger config', () => {
     await mw(req, res, () => { throw new Error('next should not be called'); });
     expect(status).toBe(402);
     expect(body.error).toBe('invalid_voucher');
-    expect(await ledger.get('f'.repeat(64))).toBeNull();
+    expect(await ledger.get(tabId(0xf))).toBeNull();
   });
 
   it('fails closed instead of silently using memory in production', () => {
@@ -105,7 +105,7 @@ describe('tabMiddleware ledger config', () => {
     // Bounded construction smoke for the exact configuration now used by the
     // mainnet proof scripts: durable file state + explicit topology/cutover.
     expect(() => tabOrExactMiddleware({
-      connection: base.connection,
+      ...account,
       sellerPubkey: base.sellerPubkey,
       network: base.network,
       perUnit: base.perUnit,
@@ -135,10 +135,10 @@ describe('tabMiddleware ledger config', () => {
     })).not.toThrow();
   });
 
-  it('blocks an upgrade replay when a legacy mixed-case file would be invisible to the lowercase key', async () => {
+  it('refuses Vault-era hex channel ids and still requires the store cutover acknowledgement', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'channel-alias-upgrade-'));
     const legacyAlias = 'A'.repeat(64);
-    const canonical = legacyAlias.toLowerCase();
+    const legacyHex = legacyAlias.toLowerCase();
     try {
       // <=6.0.0-rc.2 accepted this spelling and used it verbatim as the file
       // name. The signature still verifies after lowercasing because it covers
@@ -149,8 +149,11 @@ describe('tabMiddleware ledger config', () => {
         deliveredCumulativeAtomic: '50000',
       }));
       const unmigrated = new FileChannelLedger(dir);
-      expect(await unmigrated.get(canonical)).toBeNull();
-      await expect(unmigrated.get(legacyAlias)).rejects.toThrow(/canonical lowercase/);
+      // A Tab address is base58; neither spelling of an old hex channel id is
+      // a key the Account ledger will ever read or write.
+      await expect(unmigrated.get(legacyHex)).rejects.toThrow(/canonical base58/);
+      await expect(unmigrated.get(legacyAlias)).rejects.toThrow(/canonical base58/);
+      expect(await unmigrated.get(tabId(0xa))).toBeNull();
       expect(() => tabMiddleware({
         ...base,
         ledger: unmigrated,

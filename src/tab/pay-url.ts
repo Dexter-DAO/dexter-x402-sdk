@@ -1,51 +1,46 @@
 /**
- * Step-3a buyer orchestration: pay a URL through a tab with ZERO seller
- * knowledge. Resolution + lifecycle only — composes resolveTabOffer,
- * openTab, and payAndFetch; no new on-chain or settlement code.
+ * Step-3a buyer orchestration: pay a URL through a Tab with zero seller
+ * knowledge. Resolution + lifecycle only: composes resolveTabOffer, openTab
+ * and payAndFetch.
  *
- * The caller owns close(): tabs amortize settle cost across requests, so
- * this function never closes the tab it returns — including when payment
- * FAILS after the tab opened (tab is non-null there; close it to settle
- * whatever streamed and free the freeze).
+ * The caller owns close(): Tabs spread billing across requests, so this
+ * function never closes the Tab it returns, including when payment fails
+ * after the Tab opened (tab is non-null there).
  *
- * Request count: two unpaid GETs precede the paid one — resolveTabOffer
- * probes to discover the offer, then payAndFetch probes again as part of
- * protocol dispatch. Three requests total per call; sellers see the extra
- * probes as ordinary 402s.
+ * Request count: two unpaid requests precede the paid one (resolveTabOffer's
+ * probe, then payAndFetch's own). Sellers see the extra probes as ordinary
+ * 402s.
  */
 import type {
   Tab,
-  VaultAdapter,
   HumanAmount,
-  ReserveFinalVoucherV2,
+  OpenTabOptions,
 } from './types';
 import type { PayResult } from '../payment/types';
 import { payAndFetch } from '../payment';
-import { openTab, humanToAtomic } from './tab';
+import { openTab, humanToAtomic, TabImpl } from './tab';
 import { resolveTabOffer } from './resolve';
 
 export interface PayUrlWithTabOptions {
-  vault: VaultAdapter;
-  /** Max single-voucher spend (human units) — quotes above this are refused. */
+  /** The buyer's principal, operator, permission and operator key. */
+  account: OpenTabOptions['account'];
+  /** A `@solana/kit` RPC for the kit's reads. */
+  rpc: OpenTabOptions['rpc'];
+  /** Required: `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`. */
+  send: OpenTabOptions['send'];
+  /** Max single-voucher spend (human units). Quotes above this are refused. */
   perUnitCap: HumanAmount;
-  /** Max cumulative tab spend (human units). */
+  /** The cap of a Tab this call opens (human units). */
   totalCap: HumanAmount;
   sessionDuration?: number;
-  facilitatorUrl?: string;
+  /** `'own'` (default) or `{ lender }`. Forwarded to openTab. */
+  funding?: OpenTabOptions['funding'];
+  feePayer?: OpenTabOptions['feePayer'];
+  /** Durable order-number store, forwarded to openTab (required; never in-memory). */
+  numbers: OpenTabOptions['numbers'];
   /**
-   * Forwarded verbatim to `openTab` — what to do when a LIVE session already
-   * exists for this (vault, seller) pair. Default `'error'` (openTab throws
-   * `LiveSessionExistsError`, which propagates out of this call); `'replace'`
-   * acknowledges the atomic revoke-then-register. See
-   * `OpenTabOptions.onLiveSession` (K-T4e).
-   */
-  onLiveSession?: 'error' | 'replace';
-  /** Exact V2 reservation fence forwarded to openTab. */
-  reserveFinalVoucherV2?: ReserveFinalVoucherV2;
-  /**
-   * Open-tab registry keyed by counterparty base58. Pass the SAME Map across
-   * calls to reuse one open tab per seller instead of re-registering
-   * (one tab per (vault, counterparty)). Newly opened tabs are added to it.
+   * Open-Tab registry keyed by seller principal. Pass the same Map across
+   * calls to reuse one open Tab per seller. Newly opened Tabs are added.
    */
   tabs?: Map<string, Tab>;
 }
@@ -81,7 +76,7 @@ export async function payUrlWithTab(
   }
   const { offer } = resolved;
 
-  // Refuse before ANY chain action when the seller quotes above the
+  // Refuse before any chain action when the seller quotes above the
   // caller's per-request authorization.
   const perUnitCapAtomic = BigInt(humanToAtomic(opts.perUnitCap));
   if (BigInt(offer.amountAtomic) > perUnitCapAtomic) {
@@ -95,22 +90,29 @@ export async function payUrlWithTab(
     };
   }
 
-  // One tab per (vault, counterparty): reuse an open one, else open —
-  // openTab registers the session AND arms the freeze (fail-closed).
+  // One Tab per seller: reuse an open one, else open under the seller's
+  // standing offer from the 402. A Tab opened for this URL asks this URL for
+  // its final bill at close().
   let tab = opts.tabs?.get(offer.payTo);
   if (!tab || !tab.state.isOpen) {
     tab = await openTab({
-      vault: opts.vault,
+      account: opts.account,
+      rpc: opts.rpc,
+      send: opts.send,
       network: 'solana:mainnet',
       seller: offer.payTo,
+      offer: offer.offer,
       perUnitCap: opts.perUnitCap,
       totalCap: opts.totalCap,
       sessionDuration: opts.sessionDuration,
-      facilitatorUrl: opts.facilitatorUrl,
-      onLiveSession: opts.onLiveSession,
-      reserveFinalVoucherV2: opts.reserveFinalVoucherV2,
+      funding: opts.funding,
+      feePayer: opts.feePayer,
+      numbers: opts.numbers,
+      closeUrl: url,
     });
     opts.tabs?.set(offer.payTo, tab);
+  } else if (tab instanceof TabImpl) {
+    tab.noteSellerUrl(url);
   }
 
   // Empty WalletSet is deliberate: the tab path needs no wallet, and a tab

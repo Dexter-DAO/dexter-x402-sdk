@@ -7,14 +7,17 @@
  * must SKIP tab options (never submit a plain transfer against them).
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { PublicKey } from '@solana/web3.js';
 import { v2Strategy } from '../v2-strategy';
 import { openTab } from '../../tab/tab';
-import type { Tab, VaultAdapter } from '../../tab/types';
+import type { Tab } from '../../tab/types';
 import type { SignedVoucher } from '../../tab/types';
-import { sessionRegisterMessage } from '../../tab/messages';
-import { DEXTER_VAULT_PROGRAM_ID } from '../../tab/instructions';
-import { finalizedReservationReceipt } from '../../tab/__tests__/reservation-fixture';
+import {
+  createFakeKit,
+  fakeNumbers,
+  fakeSigner,
+  randomAddress,
+  uninstallFakeKit,
+} from '../../tab/__tests__/fake-account-tabs';
 
 // ── Fixtures ───────────────────────────────────────────────────────────
 
@@ -69,17 +72,19 @@ function makeFakeTab(counterparty: string, voucherVersion: 1 | 2 = 1): Tab & {
   const signNextVoucher = vi.fn(
     async (incrementAtomic: string): Promise<SignedVoucher> => ({
       payload: {
-        channelId: 'ab'.repeat(32),
+        channelId: SELLER_PUBKEY,
         cumulativeAmount: incrementAtomic,
         sequenceNumber: 1,
+        quantities: [incrementAtomic],
+        notAfter: 0,
+        reference: '00'.repeat(32),
       },
-      sessionPublicKey: new Uint8Array(32).fill(1),
-      sessionRegistration: new Uint8Array(180).fill(2),
-      sessionSignature: new Uint8Array(64).fill(3),
+      voucherKey: SELLER_PUBKEY,
+      signature: new Uint8Array(64).fill(3),
     }),
   );
   const tab = {
-    channelId: 'ab'.repeat(32),
+    channelId: SELLER_PUBKEY,
     voucherVersion,
     network: 'solana:mainnet',
     counterparty,
@@ -98,9 +103,8 @@ function makeFakeTab(counterparty: string, voucherVersion: 1 | 2 = 1): Tab & {
 }
 
 /**
- * A REAL V2 tab (TabImpl via openTab) over a fake VaultAdapter, for tests
- * that assert the tab's internal voucher accounting — fake-Tab mocks can't
- * observe whether an irrevocable refused obligation remains recorded.
+ * A REAL Account Tab (TabImpl via openTab) over the in-memory kit fake, for
+ * tests that assert the tab's internal voucher accounting.
  */
 async function makeRealTab(): Promise<
   Tab & {
@@ -108,49 +112,19 @@ async function makeRealTab(): Promise<
     lastSignedVoucher: SignedVoucher | null;
   }
 > {
-  const adapter: VaultAdapter = {
-    network: 'solana:mainnet',
-    swigAddress: OTHER_PUBKEY,
-    vaultPda: OTHER_PUBKEY,
-    sessionVoucherVersion: 2,
-    authorizeSession: async scope => {
-      const publicKey = new Uint8Array(32).fill(1);
-      return {
-        publicKey,
-        privateKey: new Uint8Array(64).fill(9),
-        scope,
-        registration: sessionRegisterMessage({
-          programId: DEXTER_VAULT_PROGRAM_ID,
-          vaultPda: new PublicKey(OTHER_PUBKEY),
-          sessionPubkey: publicKey,
-          maxAmount: BigInt(scope.maxAmountAtomic),
-          expiresAt: BigInt(scope.expiresAtUnix),
-          allowedCounterparty: new PublicKey(scope.allowedCounterparty),
-          nonce: 0x8000_0007,
-          maxRevolvingCapacity: BigInt(scope.revolvingCapacityAtomic!),
-        }),
-      };
-    },
-    signWithSession: async (session, payload) => ({
-      payload: {
-        ...payload,
-        sequenceNumber: (payload.sequenceNumber | 0x8000_0000) >>> 0,
-      },
-      sessionPublicKey: session.publicKey,
-      sessionRegistration: session.registration,
-      sessionSignature: new Uint8Array(64).fill(3),
-    }),
-    signOpenTab: async () => new Uint8Array(0),
-    signCloseTab: async () => new Uint8Array(0),
-    verifyFinalVoucherV2Reservation: async () => undefined,
-  };
+  const fake = createFakeKit();
+  fake.install();
+  const offer = fake.addOffer(SELLER_PUBKEY);
   const tab = await openTab({
-    vault: adapter,
+    account: { principal: randomAddress(), operator: randomAddress(), mandate: randomAddress(), operatorKey: fakeSigner() },
+    rpc: {},
+    send: fake.send,
+    numbers: fakeNumbers(),
     network: 'solana:mainnet',
     seller: SELLER_PUBKEY, // matches TAB_ACCEPT.payTo
+    offer,
     perUnitCap: '0.005', // 5000 atomic = TAB_ACCEPT.amount
     totalCap: '5',
-    reserveFinalVoucherV2: async input => finalizedReservationReceipt(input),
   });
   return tab as Tab & {
     rollbackVoucher(v: SignedVoucher): boolean;
@@ -169,6 +143,7 @@ async function makeEvmWallets() {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  uninstallFakeKit();
 });
 
 // ── Tests ──────────────────────────────────────────────────────────────
@@ -210,8 +185,9 @@ describe('v2Strategy.pay — tab negotiation', () => {
       Buffer.from(voucherHeaders[0], 'base64').toString('utf8'),
     );
     expect(decoded.payload.cumulativeAmount).toBe('5000');
-    expect(decoded.sessionPublicKey).toBe('01'.repeat(32));
-    expect(decoded.sessionSignature).toBe('03'.repeat(64));
+    expect(decoded.payload.quantities).toEqual(['5000']);
+    expect(decoded.voucherKey).toBe(SELLER_PUBKEY);
+    expect(decoded.signature).toBe('03'.repeat(64));
 
     // The file's real success shape.
     expect(result.ok).toBe(true);
@@ -467,12 +443,13 @@ describe('v2Strategy.pay — tab negotiation', () => {
     },
   );
 
-  it('keeps a refused V2 obligation recorded and never double-pays through exact', async () => {
+  it('a real Account Tab rolls back a refused voucher, then pays exact once (no double count)', async () => {
     const tab = await makeRealTab();
+    expect(tab.voucherVersion).toBe(1);
 
-    // A prior paid FINAL obligation on the tab.
+    // A prior paid voucher on the tab.
     const preRefusal = await tab.signNextVoucher('5000');
-    expect(preRefusal.payload.sequenceNumber).toBe(0x8000_0001);
+    expect(preRefusal.payload.sequenceNumber).toBe(1);
 
     const refusedVouchers: string[] = [];
     const order: string[] = [];
@@ -495,7 +472,7 @@ describe('v2Strategy.pay — tab negotiation', () => {
     const challenge = await v2Strategy.parseChallenge(
       make402([TAB_ACCEPT, EXACT_EVM_ACCEPT]),
     );
-    const result = await v2Strategy.pay(
+    await v2Strategy.pay(
       'https://example.com/api',
       { method: 'GET' },
       challenge!,
@@ -503,37 +480,18 @@ describe('v2Strategy.pay — tab negotiation', () => {
       { tab, maxAmountAtomic: '100000' },
     );
 
-    // The V2 voucher was attempted once. Its exact durable reservation makes
-    // fallback to another payment rail unsafe, so exact was never attempted.
-    expect(order).toEqual(['voucher']);
-    expect(result).toMatchObject({
-      ok: false,
-      reason: 'error',
-      detail: expect.stringMatching(/must be reconciled/i),
-    });
-
-    // The refused FINAL obligation remains the tab's authoritative state.
+    // Nothing is reserved per voucher on the Account, so the refused voucher
+    // rolls back and the generic path pays exact once.
+    expect(order[0]).toBe('voucher');
+    expect(order).toContain('exact');
     expect(refusedVouchers).toHaveLength(1);
-    const refused = JSON.parse(
-      Buffer.from(refusedVouchers[0], 'base64').toString('utf8'),
-    );
-    expect(refused.payload.sequenceNumber).toBe(0x8000_0002);
+    const refused = JSON.parse(Buffer.from(refusedVouchers[0], 'base64').toString('utf8'));
+    expect(refused.payload.sequenceNumber).toBe(2);
     expect(refused.payload.cumulativeAmount).toBe('10000');
-    expect(refused.reservationReceipt).toMatchObject({
-      contract: 'dexter-native-tab-open-receipt/v1',
-      transaction: '5'.repeat(88),
-      commitment: 'confirmed',
-      seller: SELLER_PUBKEY,
-      channelId: refused.payload.channelId,
-      sessionPublicKey: refused.sessionPublicKey,
-      cumulativeAmountAtomic: '10000',
-      sequenceNumber: 0x8000_0002,
-      reservationAmountAtomic: '5000',
-      currentOutstandingAfterAtomic: '5000',
-    });
-    expect(refused.reservationReceipt.voucherDigest).toMatch(/^[0-9a-f]{64}$/);
-    expect(tab.lastSignedVoucher?.payload).toEqual(refused.payload);
-    expect(tab.state.spent).toBe('0.01');
+    expect(refused.reservationReceipt).toBeUndefined();
+    // The tab's odometer is back at the pre-refusal voucher.
+    expect(tab.lastSignedVoucher?.payload).toEqual(preRefusal.payload);
+    expect(tab.state.spent).toBe('0.005');
   });
 
   it('ignores the tab when its counterparty does not match the option payTo', async () => {

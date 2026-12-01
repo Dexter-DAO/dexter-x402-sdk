@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { fakeVoucher, tabId } from './tab-ids';
 import {
   ChannelLeaseLostError,
   FileChannelLedger,
@@ -7,16 +8,6 @@ import {
   type ChannelLedgerEntry,
   type ChannelLease,
 } from '../channel-ledger';
-import type { SignedVoucher } from '../../types';
-
-function fakeVoucher(channelId: string, cumulativeAmount: string): SignedVoucher {
-  return {
-    payload: { channelId, cumulativeAmount, sequenceNumber: 1 },
-    sessionPublicKey: new Uint8Array(32).fill(1),
-    sessionRegistration: new Uint8Array(188).fill(2),
-    sessionSignature: new Uint8Array(64).fill(3),
-  };
-}
 
 async function acquire(
   ledger: ChannelLedger,
@@ -39,7 +30,7 @@ async function seed(
 }
 
 describe('InMemoryChannelLedger', () => {
-  const channelId = 'a'.repeat(64);
+  const channelId = tabId(0xa);
 
   it('returns null for an unknown channel', async () => {
     const ledger = new InMemoryChannelLedger();
@@ -55,8 +46,8 @@ describe('InMemoryChannelLedger', () => {
 
   it('rejects noncanonical case before creating an alias key', async () => {
     const ledger = new InMemoryChannelLedger();
-    await expect(ledger.get('A'.repeat(64))).rejects.toThrow(/canonical lowercase/);
-    expect(await ledger.get('a'.repeat(64))).toBeNull();
+    await expect(ledger.get('A'.repeat(64))).rejects.toThrow(/canonical base58/);
+    expect(await ledger.get(tabId(0xa))).toBeNull();
   });
 
   it('does not expose an unfenced mutable reference from get()', async () => {
@@ -82,21 +73,30 @@ describe('InMemoryChannelLedger', () => {
     expect(got?.lastVoucher?.payload.cumulativeAmount).toBe('100000');
   });
 
-  it('preserves the optional onChain snapshot when present', async () => {
-    const ledger = new InMemoryChannelLedger();
-    await seed(ledger, channelId, {
-      lastVoucher: fakeVoucher(channelId, '100000'),
-      deliveredCumulativeAtomic: '0',
-      onChain: {
-        spentAtomic: '0',
-        crystallizedCumulativeAtomic: '0',
-        currentOutstandingAtomic: '0',
-        lastLockedSequence: 0,
-        fetchedAtUnixSec: 1718000000,
+  it('refuses a stored entry written by a pre-Account SDK (no version, Vault voucher)', async () => {
+    const { deserializeChannelLedgerEntry } = await import('../channel-ledger');
+    expect(() => deserializeChannelLedgerEntry({
+      lastVoucher: {
+        payload: { channelId, cumulativeAmount: '1', sequenceNumber: 1 },
+        sessionPublicKey: '01'.repeat(32),
+        sessionRegistration: '02'.repeat(188),
+        sessionSignature: '03'.repeat(64),
       },
-    });
-    const got = await ledger.get(channelId);
-    expect(got?.onChain?.fetchedAtUnixSec).toBe(1718000000);
+      deliveredCumulativeAtomic: '0',
+    } as never)).toThrow(/pre-Account SDK/);
+  });
+
+  it('round-trips the Account voucher under entry version 2', async () => {
+    const { serializeChannelLedgerEntry, deserializeChannelLedgerEntry, CHANNEL_LEDGER_ENTRY_VERSION } =
+      await import('../channel-ledger');
+    const entry = { lastVoucher: fakeVoucher(channelId, '7', 3), deliveredCumulativeAtomic: '5' };
+    const stored = serializeChannelLedgerEntry(entry);
+    expect(stored.version).toBe(CHANNEL_LEDGER_ENTRY_VERSION);
+    expect(stored.version).toBe(2);
+    expect(stored.lastVoucher?.voucherKey).toBe(tabId(0x1));
+    const back = deserializeChannelLedgerEntry(JSON.parse(JSON.stringify(stored)));
+    expect(back.lastVoucher?.payload).toEqual(entry.lastVoucher.payload);
+    expect(back.lastVoucher?.signature).toEqual(entry.lastVoucher.signature);
   });
 
   it('deletes a channel', async () => {
@@ -116,7 +116,7 @@ import { join as pathJoin } from 'node:path';
 describe('ChannelLedger.update — serializes concurrent read-modify-write', () => {
   it('10 concurrent +1 increments on one channel do not lose updates', async () => {
     const ledger = new InMemoryChannelLedger();
-    const channelId = 'e'.repeat(64);
+    const channelId = tabId(0xe);
     const lease = await acquire(ledger, channelId);
     await ledger.set(channelId, { lastVoucher: fakeVoucher(channelId, '0'), deliveredCumulativeAtomic: '0' }, lease);
     await Promise.all(Array.from({ length: 10 }, () =>
@@ -131,7 +131,7 @@ describe('ChannelLedger.update — serializes concurrent read-modify-write', () 
 });
 
 describe('FileChannelLedger', () => {
-  const channelId = 'b'.repeat(64);
+  const channelId = tabId(0xb);
 
   it('persists across instances (survives a simulated restart)', async () => {
     const dir = await mkdtemp(pathJoin(tmpdir(), 'chanledger-'));
@@ -146,7 +146,7 @@ describe('FileChannelLedger', () => {
       const got = await reader.get(channelId);
       expect(got?.deliveredCumulativeAtomic).toBe('150000');
       expect(got?.lastVoucher?.payload.cumulativeAmount).toBe('200000');
-      expect(got?.lastVoucher?.sessionSignature.length).toBe(64);
+      expect(got?.lastVoucher?.signature.length).toBe(64);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -156,12 +156,12 @@ describe('FileChannelLedger', () => {
     const dir = await mkdtemp(pathJoin(tmpdir(), 'chanledger-'));
     try {
       const ledger = new FileChannelLedger(dir);
-      expect(await ledger.get('c'.repeat(64))).toBeNull();
+      expect(await ledger.get(tabId(0xc))).toBeNull();
       await expect(
         ledger.tryAcquireLease('../escape', 60_000),
-      ).rejects.toThrow(/canonical lowercase/);
-      await expect(ledger.get('B'.repeat(64))).rejects.toThrow(/canonical lowercase/);
-      expect(await ledger.get('b'.repeat(64))).toBeNull();
+      ).rejects.toThrow(/canonical base58/);
+      await expect(ledger.get('B'.repeat(64))).rejects.toThrow(/canonical base58/);
+      expect(await ledger.get(tabId(0xb))).toBeNull();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -209,7 +209,7 @@ describe('FileChannelLedger', () => {
 });
 
 describe('channel lease — reject concurrent same-channel metering', () => {
-  const channelId = 'f'.repeat(64);
+  const channelId = tabId(0xf);
 
   it('rejects non-finite, fractional, tiny, and timer-overflow TTLs', async () => {
     const ledger = new InMemoryChannelLedger();
@@ -245,7 +245,7 @@ describe('channel lease — reject concurrent same-channel metering', () => {
 
   it('rejects stale writes and stale release after crash takeover', async () => {
     const ledger = new InMemoryChannelLedger();
-    const ch = 'b'.repeat(64);
+    const ch = tabId(0xb);
     const crashed = await acquire(ledger, ch, 5);
     await ledger.set(ch, { lastVoucher: fakeVoucher(ch, '1000'), deliveredCumulativeAtomic: '1' }, crashed);
     await new Promise((r) => setTimeout(r, 15));
@@ -263,7 +263,7 @@ describe('channel lease — reject concurrent same-channel metering', () => {
     // is separate, so acquisition must not fabricate revenue history.
     const dir = await mkdtemp(pathJoin(tmpdir(), 'chanledger-'));
     try {
-      const fresh = 'a'.repeat(64);
+      const fresh = tabId(0xa);
       const ledger = new FileChannelLedger(dir);
       const lease = await acquire(ledger, fresh);
       const got = await ledger.get(fresh);

@@ -4,23 +4,13 @@ import { v2Strategy } from '../../../payment/v2-strategy';
 
 const SELLER = 'GmaDrppjnZBxjBVgxiZJWFY7tXJVHTYUBVoBtmofpNNw';
 const CAIP2 = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
-const FEE_PAYER = '4Nd1mY5K6kBpFNDdYWvvz4gG8hpHQNYJdEPGuoNFhq9b';
+const OFFER = '4Nd1mY5K6kBpFNDdYWvvz4gG8hpHQNYJdEPGuoNFhq9b';
 
+// A Tab challenge needs no facilitator: any fetch is a test failure.
 const realFetch = globalThis.fetch;
 beforeEach(() => {
   globalThis.fetch = vi.fn(async (input: any) => {
-    const u = String(input);
-    if (u.endsWith('/supported')) {
-      return new Response(JSON.stringify({
-        kinds: [{
-          x402Version: 2,
-          scheme: 'exact',
-          network: CAIP2,
-          extra: { feePayer: FEE_PAYER, decimals: 6 },
-        }],
-      }), { status: 200 });
-    }
-    throw new Error(`unexpected fetch in test: ${u}`);
+    throw new Error(`unexpected fetch in test: ${String(input)}`);
   }) as any;
 });
 afterEach(() => { globalThis.fetch = realFetch; });
@@ -47,7 +37,7 @@ const mw = () => tabChallengeMiddleware({
   sellerPubkey: SELLER,
   network: 'solana:mainnet',
   perUnit: '0.01',
-  facilitatorUrl: 'http://127.0.0.1:4072',
+  offer: OFFER,
 });
 
 /** Decode the base64-encoded PAYMENT-REQUIRED header into the requirements object */
@@ -76,8 +66,8 @@ describe('tabChallengeMiddleware', () => {
     expect(accepts[0].network).toBe(CAIP2);
     expect(accepts[0].maxAmountRequired).toBe('10000');
     expect(accepts[0].extra).toMatchObject({
+      offer: OFFER,
       voucherHeader: 'x-tab-voucher',
-      registrationEncoding: 'base64(188-byte sessionRegisterMessage)',
       termsVersion: 'dexter-tab-hosted-pay-before-delivery/v1',
       acceptanceRule: 'pay_before_delivery_seller_2xx',
     });
@@ -105,17 +95,14 @@ describe('tabChallengeMiddleware', () => {
     });
   });
 
-  it('answers 503 + Retry-After when the facilitator is unreachable', async () => {
-    globalThis.fetch = vi.fn(async () => {
-      throw new Error('connect ECONNREFUSED');
-    }) as any;
+  it('carries no Vault registration encoding and calls no facilitator', async () => {
     const { req, res } = fakeReqRes();
-    const next = vi.fn();
-    await mw()(req, res, next);
-    expect(next).not.toHaveBeenCalled(); // transient → honest 503, not a 500
-    expect(res.statusCode).toBe(503);
-    expect(res.headers['Retry-After']).toBe('5');
-    expect((res.body as any).error).toBe('challenge_unavailable');
+    await mw()(req, res, vi.fn());
+    expect(res.statusCode).toBe(402);
+    const accepts = (decodePaymentRequired(res.headers['PAYMENT-REQUIRED']) as any).accepts;
+    expect(accepts[0].extra.registrationEncoding).toBeUndefined();
+    expect(accepts[0].extra.feePayer).toBeUndefined();
+    expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
   it('passes voucher-carrying requests through to tabMiddleware', async () => {

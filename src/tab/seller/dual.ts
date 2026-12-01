@@ -2,7 +2,7 @@
  * Dual-rail tab seller: ONE middleware advertising BOTH payment rails in a
  * single standard x402 v2 402 challenge —
  *
- *   scheme 'tab'   — agents open a freeze-protected tab and stream vouchers
+ *   scheme 'tab'   — agents open an Account Tab and stream vouchers
  *   scheme 'exact' — one-shot buyers (and catalog verifiers, which cannot
  *                    open tabs) pay per request
  *
@@ -20,26 +20,34 @@
  * underpayment hole this middleware must never take (pinned in dual.test.ts).
  */
 import type { RequestHandler } from 'express';
-import type { Connection } from '@solana/web3.js';
 import { PublicKey } from '@solana/web3.js';
 
 import { createX402Server, type X402Server } from '../../server/x402-server';
 import type { X402Request } from '../../server/middleware';
-import { SOLANA_MAINNET_NETWORK } from '../../constants';
 import { encodeBase64Json } from '../../utils';
-import { tabMiddleware, TAB_VOUCHER_HEADER } from './middleware';
+import { tabMiddleware, TAB_VOUCHER_HEADER, type TabMiddlewareConfig } from './middleware';
 import type { TabMiddlewareOptions } from './types';
-import { humanToAtomic } from '../tab';
+import { buildTabAccept, resolveTabAcceptBasis } from './challenge';
 import type { HumanAmount, TabNetworkId } from '../types';
 
 export interface TabOrExactConfig {
-  /** For tab voucher verification (V6 session PDA reads). */
-  connection: Connection;
-  /** Seller pubkey — payTo on BOTH rails. */
+  /** A `@solana/kit` RPC for the tab rail's Tab reads. */
+  rpc: TabMiddlewareConfig['rpc'];
+  /** The seller's standing offer address (advertised in the tab entry). */
+  offer: string;
+  /** The seller's billing key: signs the tab rail's bills. */
+  billingKey: TabMiddlewareConfig['billingKey'];
+  /** Pays the tab rail's bill fees. */
+  feePayer: TabMiddlewareConfig['feePayer'];
+  /** Lands the tab rail's bills. */
+  /** Required: `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`. */
+  send: TabMiddlewareConfig['send'];
+  /** Seller address: the tab rail's principal and the exact rail's payTo. */
   sellerPubkey: string | PublicKey;
   network: TabNetworkId;
   /** Price per request, human units — identical on both rails. */
   perUnit: HumanAmount;
+  /** Facilitator for the exact rail only. A Tab has no facilitator step. */
   facilitatorUrl?: string;
   description?: string;
   /** Durable seller-owned tab ledger. Required by production safety modes. */
@@ -48,59 +56,32 @@ export interface TabOrExactConfig {
   ledgerSafetyMode?: TabMiddlewareOptions['ledgerSafetyMode'];
   /** Maximum stream lease duration before crash takeover is permitted. */
   leaseTtlMs?: TabMiddlewareOptions['leaseTtlMs'];
-  /**
-   * Keyless crystallization cadence for the tab rail — forwarded verbatim to
-   * `tabMiddleware` (see `TabMiddlewareOptions.lockCadence`). This is the
-   * seller's own on-chain LockVoucher dial (mid-stream protection); ADVISORY
-   * as of 5.3.1 — it defers to the facilitator-owned cadence engine as that
-   * engine rolls out server-side, and stays your mid-stream protection until
-   * it is live on your facilitator. Omitted → armed by default
-   * (`thresholdAtomic: humanToAtomic('0.10'), onClose: true`). Pass
-   * `{ onClose: false }` to disarm the close-time lock, or `{ thresholdAtomic }`
-   * to change the threshold cadence.
-   */
+  /** The tab rail's billing dial, forwarded to `tabMiddleware` (see `TabMiddlewareOptions.lockCadence`). */
   lockCadence?: TabMiddlewareOptions['lockCadence'];
 }
 
-const NETWORK_TO_CAIP2: Partial<Record<TabNetworkId, string>> = {
-  'solana:mainnet': SOLANA_MAINNET_NETWORK,
-};
-
 export function tabOrExactMiddleware(config: TabOrExactConfig): RequestHandler {
-  const caip2 = NETWORK_TO_CAIP2[config.network];
-  if (!caip2) {
-    throw new Error(`tabOrExactMiddleware: unsupported network "${config.network}"`);
-  }
-  const payTo =
-    typeof config.sellerPubkey === 'string'
-      ? config.sellerPubkey
-      : config.sellerPubkey.toBase58();
-  new PublicKey(payTo); // validate at construction, not per request
+  const basis = resolveTabAcceptBasis('tabOrExactMiddleware', config);
+  const { caip2, payTo, amountAtomic } = basis;
 
-  // Challenge-only on the tab side (verify belongs to tabMiddleware,
-  // settlement to the facilitator); the exact server ALSO verifies/settles —
-  // always with explicit requirements (see file header).
-  const tabServer: X402Server = createX402Server({
-    payTo,
-    network: caip2,
-    scheme: 'tab',
-    facilitatorUrl: config.facilitatorUrl,
-  });
+  // The tab entry is built locally (no facilitator); the exact server builds,
+  // verifies and settles the exact rail, always with explicit requirements
+  // (see file header).
   const exactServer: X402Server = createX402Server({
     payTo,
     network: caip2,
     scheme: 'exact',
     facilitatorUrl: config.facilitatorUrl,
   });
-  const amountAtomic = humanToAtomic(config.perUnit);
-
   const tabRail = tabMiddleware({
-    connection: config.connection,
+    rpc: config.rpc,
     sellerPubkey: payTo,
+    offer: config.offer,
+    billingKey: config.billingKey,
+    feePayer: config.feePayer,
+    send: config.send,
     network: config.network,
     perUnit: config.perUnit,
-    settle: 'on-close',
-    facilitatorUrl: config.facilitatorUrl,
     ledger: config.ledger,
     ledgerSafetyMode: config.ledgerSafetyMode,
     leaseTtlMs: config.leaseTtlMs,
@@ -174,18 +155,18 @@ export function tabOrExactMiddleware(config: TabOrExactConfig): RequestHandler {
     // The body carries `accepts` too (unlike tabChallengeMiddleware's `{}`):
     // catalog ingestion reads bodies, not just headers.
     try {
-      const opts = { amountAtomic, resourceUrl, description: config.description };
-      const [tabReqs, exactReqs] = await Promise.all([
-        tabServer.buildRequirements(opts),
-        exactServer.buildRequirements(opts),
-      ]);
-      const merged = { ...tabReqs, accepts: [...tabReqs.accepts, ...exactReqs.accepts] };
+      const exactReqs = await exactServer.buildRequirements({
+        amountAtomic,
+        resourceUrl,
+        description: config.description,
+      });
+      const merged = { ...exactReqs, accepts: [buildTabAccept(basis), ...exactReqs.accepts] };
       res
-        .set({ 'PAYMENT-REQUIRED': tabServer.encodeRequirements(merged) })
+        .set({ 'PAYMENT-REQUIRED': encodeBase64Json(merged) })
         .status(402)
         .json({ error: 'Payment required', accepts: merged.accepts, resource: merged.resource });
     } catch (err) {
-      // Transient (facilitator unreachable while building the challenge):
+      // Transient (facilitator unreachable while building the exact entry):
       // 503 + Retry-After, same contract as tabChallengeMiddleware.
       const detail = (err as { message?: string })?.message ?? String(err);
       res
