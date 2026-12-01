@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Not for publish: waits on `@dexterai/account/tabs` and its public availability.
+
+### Changed (breaking, Tabs only)
+
+- `@dexterai/x402/tab` and `@dexterai/x402/tab/seller` run on the Dexter Account. A Tab is a ClaimsCore Running
+  Tab: the buyer's operator opens it with one commit under the seller's standing offer, the operator key signs
+  the vouchers, and the seller bills them on chain with its own billing key. No facilitator signs or sends any
+  Tab step. The kit, `@dexterai/account/tabs`, is loaded lazily; `src/tab/account-tabs.ts` declares the surface
+  used until the kit ships.
+- `@dexterai/account` (`>=0.1.0-next.0`) is a new optional peer dependency. `@dexterai/vault` is no longer a peer
+  or development dependency; nothing in the package imports it.
+- Buyer: `openTab` takes `account`, `rpc`, `send` and `offer` in place of `vault`; `funding` defaults to `'own'`;
+  `TabNeedsSetupError`, `TabOfferNotUsableError`, `TabLimitExceededError` and `TabCloseDeferredError` are new.
+  `close()` asks the seller over HTTP (`x-tab-close: final-bill`) to send its final bill, or ends the Tab on
+  chain after expiry.
+- Seller: `tabMiddleware` and `tabOrExactMiddleware` take `rpc`, `offer`, `billingKey`, `feePayer` and `send`;
+  `lockCadence` drives on-chain bills. `SellerTab.voucherKey`, `voucherKeyStatus` and `lastBillableAt` are new;
+  `sessionPublicKey` is a deprecated alias of `voucherKey`. A stopping voucher key is billed at once; a stopped
+  one, or one past its last billable moment, is refused. `tabChallengeMiddleware` takes `offer` and calls no
+  facilitator; the 402 tab entry carries the offer as `extra.offer`.
+- `SignedVoucher` carries `voucherKey` and `signature`; `VoucherPayload` adds `quantities`, `notAfter` and
+  `reference`. Channel ids are Tab addresses (base58). Channel ledger entries are version 2; entries written by
+  an earlier SDK are refused on read.
+- `TabTerms` (the 402 descriptor) is renamed `TabOfferTerms`, with `offer`, a Running Tab `settlement` and
+  `credit`. `TabTerms` remains as a deprecated alias.
+
+### Removed
+
+- `@dexterai/x402/tab/adapters/solana` (the Vault adapter, its lookup-table sender, the passkey helpers and the
+  FINAL V2 reservation verifier).
+- From `./tab`: `tabFromGrant`, `resumeTab`, `armTabOpen`, `DEFAULT_FACILITATOR_URL`, the session, message,
+  instruction and reservation exports, `VaultAdapter` and its option types, `HistoricalV1MigrationRequiredError`,
+  `SessionScopeExceededError`, `LiveSessionExistsError` and `HOSTED_TAB_REGISTRATION_ENCODING`.
+- From `./tab/seller`: `parseRegistration`, `verifyRegistrationOnChain`, `verifyVoucherSignature`,
+  `enforceScope`, `InvalidRegistrationError`, `OnChainVerificationError`, `InvalidVoucherSignatureError`,
+  `OnChainLedgerSnapshot`, and the `settle` and `connection` options.
+
 ## [6.2.0] - 2026-12-01
 
 ### Added

@@ -17,9 +17,8 @@ The full API surface. For what the SDK *is* and why, start with the [README](./R
 ## Package exports
 
 ```typescript
-// Tabs (Solana): buyer
-import { payUrlWithTab, resolveTabTerms, resolveTabOffer } from '@dexterai/x402/tab';
-import { createSolanaVaultAdapter, passkeySignerFromP256Keypair } from '@dexterai/x402/tab/adapters/solana';
+// Tabs (Solana, on the Dexter Account): buyer
+import { openTab, payUrlWithTab, resolveTabTerms, resolveTabOffer } from '@dexterai/x402/tab';
 
 // Tabs (Solana): seller
 import { tabChallengeMiddleware, tabMiddleware, tabOrExactMiddleware, requireTab, openSse } from '@dexterai/x402/tab/seller';
@@ -42,122 +41,80 @@ import { createSolanaAdapter, createEvmAdapter } from '@dexterai/x402/adapters';
 import { toAtomicUnits, fromAtomicUnits } from '@dexterai/x402/utils';
 ```
 
-> `@dexterai/vault` is a **peer dependency** at `^0.44.0`: install it alongside v6 x402. The package checks use vault 0.44.0 as the supported minimum.
+> The Tab entries run on `@dexterai/account` (the Dexter Account kit), an optional peer dependency: install it to use `./tab` or `./tab/seller`. Nothing else in the package needs it. Without it, a Tab call fails with `AccountTabsUnavailableError`.
 
 ---
 
 ## Tabs (buyer)
 
+A Tab is a Running Tab on the Dexter Account. The buyer's operator opens it with one commit under the seller's standing offer; the operator key signs every voucher; the seller bills on chain with its own billing key. The kit (`@dexterai/account/tabs`) prepares each transaction and never sends one, so the buyer passes `send`: a function that lands a prepared transaction and returns its signature.
+
+### `openTab(options) → Promise<Tab>`
+
+| Option | Type | Description |
+|---|---|---|
+| `account` | `TabAccount` | `{ principal, operator, mandate, operatorKey }`: the buyer's principal, the operator, the operator's permission, and the operator key signer |
+| `rpc` | `TabsRpc` | A `@solana/kit` RPC |
+| `send` | `TabTransactionSender` | Lands a prepared transaction and returns its signature |
+| `network` | `'solana:mainnet'` | |
+| `seller` | `string` | The seller's principal (the `402`'s `payTo`) |
+| `offer` | `string` | The seller's standing offer (the `402` tab entry's `extra.offer`) |
+| `perUnitCap` | `HumanAmount` | Largest single voucher increment this handle signs (checked locally) |
+| `totalCap` | `HumanAmount` | The Tab's cap |
+| `sessionDuration` | `number` | Seconds until the Tab expires, within the offer's life. Default 3600 |
+| `funding` | `'own' \| { lender }` | Default `'own'`: the buyer's own cash. `{ lender }` opens the Tab on a lender's line |
+| `feePayer` | `TabSigner` | Pays the commit's fees and deposits. Default: `account.operatorKey` |
+| `numbers` | `TabNumberStore` | The kit's order-number store, so a retried open reuses its order number |
+| `closeUrl` | `string` | A URL behind the seller's middleware for `close()`. Default: the last URL the handle streamed from or was opened for |
+
+Before preparing anything, `openTab` reads the offer from chain and refuses one that belongs to another seller, is paused, or does not post the amount-only price list (`TabOfferNotUsableError`). When the buyer's own line does not exist yet, it throws `TabNeedsSetupError`; its `setup` carries the kit's steps, and nothing was sent.
+
+The returned `Tab`:
+
+- `channelId`: the Tab's address. `counterparty`: the seller's principal. `voucherVersion`: `1`, the Account's tally message.
+- `state`: `{ isOpen, spent, remaining, expiresInSec }`, in human units.
+- `signNextVoucher(incrementAtomic)`: signs the next cumulative voucher. On an amount-only Tab its `quantities` is `[cumulativeAmount]`. Throws `TabLimitExceededError` past `perUnitCap`, the cap or the expiry, without signing.
+- `stream(url, init)`: signs a voucher for `perUnitCap`, sends it as `X-Tab-Voucher`, and yields the seller's SSE chunks.
+- `close()`: the buyer cannot close a Tab on chain yet. `close()` asks the seller over HTTP (`x-tab-close: final-bill`, with the last voucher) to send its final bill, and returns `{ settledAmount, settleTx, endedBy: 'seller-final-bill' }`. If the seller does not answer with a final bill, or nothing was signed, it throws `TabCloseDeferredError` and the handle stays open: the cap stays held until the Tab expires. Called after expiry, `close()` ends the Tab on chain (`prepareEndTab`) and returns `endedBy: 'end-after-expiry'`. `grossAmount`, `feeAmount` and `netAmount` are present when the seller reports them.
+
 ### `payUrlWithTab(url, init, opts) → Promise<{ result, tab }>`
 
-Opens (or reuses) a lock-protected tab to the seller discovered from the URL's `402` challenge, and pays. `opts`: `{ vault, perUnitCap, totalCap, tabs, reserveFinalVoucherV2 }`. Reuse one `tabs` map across calls to keep a single open tab per seller; `tab.close()` settles everything spent in one transaction. V2 requires `reserveFinalVoucherV2`; see [FINAL V2 reservation provider](#final-v2-reservation-provider).
+Opens (or reuses) a Tab with the seller and standing offer discovered from the URL's `402` challenge, and pays. `opts`: `{ account, rpc, send, perUnitCap, totalCap, tabs, sessionDuration?, funding?, feePayer?, numbers? }`. Reuse one `tabs` map across calls to keep a single open Tab per seller. A seller quote above `perUnitCap` is refused before any chain step.
 
 ```ts
-import { payUrlWithTab, type ReserveFinalVoucherV2 } from '@dexterai/x402/tab';
+import { payUrlWithTab } from '@dexterai/x402/tab';
 
-const reserveFinalVoucherV2: ReserveFinalVoucherV2 = async (input) => {
-  const response = await fetch('/api/native-tab/reserve', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(input),
-  });
-  if (!response.ok) throw new Error(`reservation failed: ${response.status}`);
-  return response.json();
-};
 const tabs = new Map();
 const { result, tab } = await payUrlWithTab(
   'https://api.example.com/paid/infer',
   { method: 'GET' },
-  {
-    vault,
-    perUnitCap: '0.01',
-    totalCap: '1.00',
-    tabs,
-    reserveFinalVoucherV2,
-  },
+  { account, rpc, send, perUnitCap: '0.01', totalCap: '1.00', tabs },
 );
 await tab?.close();
 ```
 
-### `resolveTabTerms(url) → Promise<TabResolution>`
+### `resolveTabTerms(url) → Promise<TabTermsResult>`
 
-Reads a URL's tab terms without paying. Returns `{ kind: 'terms', terms: { counterparty, perRequest, network, settlement } }`, or a non-terms kind when the URL offers no tab.
+Reads a URL's Tab offer terms without paying. Returns `{ kind: 'terms', terms }` with `terms: TabOfferTerms` (`counterparty`, `offer`, `perRequest`, `asset`, `network`, `settlement`, `credit`), or a non-terms kind when the URL offers no Tab. The price list, limits, life, the seller's fee rate and the billing authority are on chain: read them with `readTabOffer(rpc, terms.offer)` from `@dexterai/account/tabs`.
+
+`TabOfferTerms` was named `TabTerms`; that name stays as a deprecated alias. The kit exports a different `TabTerms` (a Tab's committed terms), which x402 does not re-export.
 
 ```ts
 import { resolveTabTerms } from '@dexterai/x402/tab';
 
 const resolved = await resolveTabTerms('https://api.example.com/paid/tick');
 if (resolved.kind === 'terms') {
-  console.log(resolved.terms.counterparty, resolved.terms.perRequest.human);
-  // settlement: { custody: 'non-custodial', protection: 'lock', settleOn: 'close' }
+  console.log(resolved.terms.counterparty, resolved.terms.offer, resolved.terms.perRequest.human);
+  // settlement: { custody: 'non-custodial', capHeld: 'at-open', billing: 'seller-cadence', moneyMoves: 'at-collection' }
+  // credit: { underCreditLine: true, defaultFunding: 'own' }
 }
 ```
-
-### `createSolanaVaultAdapter(options)`
-
-Builds the `vault` adapter the buyer calls drive through.
-
-| Option | Type | Description |
-|---|---|---|
-| `connection` | `Connection` | Your Solana `Connection` (any RPC) |
-| `swigAddress` | `string` | The vault's Swig state account, from enrollment |
-| `vaultPda` | `string` | The vault's gate PDA, from enrollment |
-| `passkeySigner` | `PasskeySignerWithPublicKey` | A `signOperation(operationMessage)` signer (see below) |
-| `feePayer` | `Signer` | Lamport fee payer |
-
-The `passkeySigner` uses Vault 0.44.0's canonical shape: `{ credentialId, publicKey, signOperation(operationMessage) }`. The adapter passes the raw operation bytes. The signer obtains the canonical V7 200-byte challenge binding the fixed program, exact vault, current monotonic authorization nonce, operation hash, and fresh ceremony entropy; the adapter owns only the precompile assembly. Do not substitute a bare `sha256(operationMessage)` challenge for V7 operations.
-
-- **Browser:** vault's `DexterApiBrowserPasskeySigner` — drops in with no shim.
-- **CLI / server agent:** `passkeySignerFromP256Keypair(kp, { resolveAuthorizationContext })` from `@dexterai/x402/tab/adapters/solana`, wrapping a locally-held P-256 keypair. The resolver must read the current `PasskeyAuthorization` state immediately before a revoke ceremony; the helper never guesses that nonce.
-
-```ts
-import { fetchPasskeyAuthorizationState } from '@dexterai/vault';
-import { DEXTER_VAULT_PROGRAM_ID } from '@dexterai/vault/constants';
-import { passkeySignerFromP256Keypair } from '@dexterai/x402/tab/adapters/solana';
-import { PublicKey } from '@solana/web3.js';
-
-const passkeySigner = passkeySignerFromP256Keypair(kp, {
-  resolveAuthorizationContext: async () => {
-    const authorization = await fetchPasskeyAuthorizationState(
-      connection,
-      new PublicKey(vaultPda),
-    );
-    if (!authorization) throw new Error('passkey authorization unavailable');
-    return {
-      programId: DEXTER_VAULT_PROGRAM_ID,
-      vault: authorization.vault,
-      nonce: authorization.nonce,
-    };
-  },
-});
-```
-
-### FINAL V2 reservation provider
-
-Before a FINAL V2 voucher is returned to merchant-facing code, the buyer must reserve its exact increment through `reserveFinalVoucherV2`. This is a money-side effect and normally belongs in the buyer's authenticated backend, not browser JavaScript. The callback must be idempotent for the same input, use `input.idempotencyKey` as its stable caller-operation identity, and return the complete `FinalVoucherV2ReservationReceipt` only after the exact transaction reaches at least Solana confirmed commitment. Provider receipt and lifecycle IDs remain provider-owned; they are not aliases for the SDK idempotency key. The transaction must contain exactly the canonical `settle_voucher(increment=true)` instruction followed by an SPL Memo v2 instruction whose sole account is the Dexter authority signer and whose UTF-8 data is `finalVoucherV2ReservationMemo(input)`. The Solana adapter independently requires signature status and transaction visibility at least confirmed, verifies both instructions, then reads coherent Vault/SessionAccount post-state at confirmed with `minContextSlot` set only from the independently fetched transaction slot. Processed-only evidence, `{ armed: true }`, a broadcast-only response, a provider-only voucher assertion, or a receipt that does not match the voucher is rejected. A finalized transaction is accepted as stronger evidence if already observed, but this interactive path never polls or waits for finalization.
-
-```ts
-const { result, tab } = await payUrlWithTab(url, init, {
-  vault,
-  perUnitCap: '0.01',
-  totalCap: '1.00',
-  reserveFinalVoucherV2: async (input) => {
-    const response = await fetch('https://your-backend.example/native-tab/reserve', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(input),
-    });
-    if (!response.ok) throw new Error(`reservation failed: ${response.status}`);
-    return response.json();
-  },
-});
-```
-
-The Vault instruction proves the exact session and amount. The immediately following authority-signed Memo carries `dexter-native-tab-v2-reservation/v1:<sha256>` and binds that reservation to the complete FINAL voucher and pre-reservation frontier. Provider receipt, lifecycle, and retry identifiers are deliberately outside that shared economic digest and remain separately validated receipt metadata. The provider receipt is durable lifecycle evidence, but it is not the sole voucher binding and cannot replace either transaction instruction.
 
 ---
 
 ## Sellers
+
+Setup, once: the seller's owner approves `prepareSellerTabSetup` from `@dexterai/account/tabs`. That one approval opens the receiving custody where the seller's money lands, sets the billing key, posts the price list (amount-only by default: one meter, one base unit at price 1) and posts the standing offer. The offer's address is what the middleware advertises.
 
 `tabOrExactMiddleware` is the recommended default: one middleware that advertises a tab and a one-shot price in a single 402 challenge, so agents pay by tab and one-shot callers pay exact, at the same price.
 
@@ -180,8 +137,12 @@ const ledger = new FileChannelLedger(ledgerDir, { channelIdCutover });
 
 app.get('/paid/tick',
   tabOrExactMiddleware({
-    connection,
-    sellerPubkey,
+    rpc,                    // a @solana/kit RPC
+    sellerPubkey,           // the seller's principal
+    offer,                  // the standing offer
+    billingKey,             // signs bills
+    feePayer,               // pays bill fees
+    send,                   // lands a prepared transaction, returns its signature
     network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
     perUnit: '0.01',
     ledger,
@@ -241,11 +202,28 @@ stop-the-world ledger/fence copy and legacy-key removal procedure in
 `keyLayout: 'cluster-v1'` and
 `keyspaceCutover: 'legacy-state-migrated-or-empty'`.
 
-For a tab-only endpoint, compose the two middlewares directly: `tabChallengeMiddleware` (answers voucher-less requests with the standard x402 challenge, so any agent can discover you) before `tabMiddleware` (verifies the per-charge vouchers). Both are exported from `@dexterai/x402/tab/seller`.
+For a tab-only endpoint, compose the two middlewares directly: `tabChallengeMiddleware({ sellerPubkey, offer, network, perUnit })` (answers voucher-less requests with the standard x402 challenge, so any agent can discover you; it calls no facilitator) before `tabMiddleware` (checks each voucher and bills). Both are exported from `@dexterai/x402/tab/seller`.
 
-For Native Tab V2, the buyer carries the complete reservation receipt inside the same `X-Tab-Voucher` envelope. Seller middleware treats it only as an untrusted transaction locator: before your handler can deliver, it independently requires the exact reservation signature and transaction at least confirmed, recomputes the Memo for the presented voucher, verifies the Dexter authority signature, and reads the binding, Vault, and exact SessionAccount together at confirmed with `minContextSlot` equal to the independently fetched transaction slot. That coherent read must prove the active registration, V2 wire, exact frontier, and `currentOutstanding` equal to the voucher's uncovered increment. A cached registration, equal amount, provider assertion, processed-only transaction, or missing proof is not delivery authorization. Finalized evidence is accepted when already present; delivery does not wait for it.
+`tabMiddleware` options:
 
-How the protection works: as the agent spends, accrued charges crystallize on-chain into a reservation against the buyer's wallet — sized to exactly what's accrued, not the whole wallet — so the buyer can't withdraw out from under your charges. One on-chain settle at close pays your `sellerPubkey` for everything metered; you hold no key and sign nothing.
+| Option | Type | Description |
+|---|---|---|
+| `rpc` | `TabsRpc` | A `@solana/kit` RPC; each voucher's Tab is read with it |
+| `sellerPubkey` | `string \| PublicKey` | The seller's principal. Every Tab served must be this seller's |
+| `offer` | `string` | The standing offer. Every Tab served must be under it |
+| `billingKey` | `TabSigner` | The seller's billing key; signs every bill |
+| `feePayer` | `TabSigner` | Pays bill fees |
+| `send` | `TabTransactionSender` | Lands a prepared transaction and returns its signature |
+| `perUnit`, `network` | | Price per unit and network |
+| `ledger`, `ledgerSafetyMode`, `leaseTtlMs` | | Durable channel state and its safety contract (above) |
+| `maxPerVoucherAtomic` | `AtomicAmount` | Largest single voucher increment accepted. Default 100 × `perUnit` |
+| `lockCadence` | `{ thresholdAtomic?, onClose? }` | The billing dial: bill when the delivered amount not yet billed reaches `thresholdAtomic` (default 0.10 USDC), and when each response ends if `onClose` (default true) |
+
+For every voucher the middleware reads the Tab (`readTab`), checks that it is this seller's Tab under this offer, and verifies the voucher against it (`verifyTabVoucher`: signature, voucher key, forward rule against the billed frontier and the last accepted voucher, cap, `notAfter`, sequence). The route then gets `requireTab(req)`: a `SellerTab` with `channelId` (the Tab's address), `voucherKey` (`sessionPublicKey` remains as a deprecated alias returning the same bytes), `voucherKeyStatus`, `lastBillableAt`, `cumulative()`, `deliveredCumulative()`, `recordDelivered()` and `charge()`.
+
+The buyer's owner can stop the operator's voucher key. When the Tab reads `stopping`, the middleware admits the voucher and bills it at once; a voucher from a `stopped` key, or presented after its last billable moment, is refused with `402 voucher_key_stopped`.
+
+Bills are best-effort and never block a response. A bill whose reply is lost is settled by reading the chain (`readTabBill`), so a voucher is never billed twice blind. A request carrying `x-tab-close: final-bill` is the buyer's close request: the middleware sends the final bill (`finalBill`), answers `{ closed: true, settleTx, settledAmountAtomic }`, and does not run the route.
 
 ---
 
@@ -392,6 +370,28 @@ Endpoints paid through the facilitator are auto-discovered, named, and quality-t
 
 ## Migration
 
+### Moving Tabs to the Dexter Account
+
+Tabs no longer use the Vault. `@dexterai/vault` is no longer a peer dependency; install `@dexterai/account` instead.
+
+Buyers:
+
+1. Replace `vault` with `account` (`{ principal, operator, mandate, operatorKey }`), and pass `rpc` and `send`. Pass the seller's `offer` to `openTab`; `payUrlWithTab` reads it from the `402`.
+2. Remove `reserveFinalVoucherV2`, `revolvingCapacity`, `onLiveSession` and `facilitatorUrl`. Nothing is reserved per voucher: the whole cap is held when the Tab opens. A buyer can hold several Tabs with one seller.
+3. `funding` defaults to `'own'`. Catch `TabNeedsSetupError` for an account without its own line.
+4. `SessionScopeExceededError` is now `TabLimitExceededError`. `close()` asks the seller for its final bill and throws `TabCloseDeferredError` when it cannot close yet; `TabCloseResult.sessionRevoked` is gone and `endedBy` is new.
+5. `TabTerms` is now `TabOfferTerms` (the old name is a deprecated alias); it carries `offer`, and `settlement` and `credit` describe a Running Tab.
+
+Sellers:
+
+1. Approve `prepareSellerTabSetup` once (custody, billing key, price list, offer).
+2. Replace `connection` with `rpc`, and pass `offer`, `billingKey`, `feePayer` and `send` to `tabMiddleware`/`tabOrExactMiddleware`, and `offer` to `tabChallengeMiddleware`. Drop `settle` and the tab rail's `facilitatorUrl` (the exact rail keeps it).
+3. `lockCadence` now drives on-chain bills from your billing key instead of facilitator locks.
+4. Ledger keys are Tab addresses and stored entries are version 2. Entries written by a pre-Account SDK are refused on read.
+
+Removed: `@dexterai/x402/tab/adapters/solana`, `tabFromGrant`, `resumeTab`, `armTabOpen`, `DEFAULT_FACILITATOR_URL` (from `./tab`), the session, message, instruction and FINAL V2 reservation exports, `parseRegistration`, `verifyRegistrationOnChain`, `verifyVoucherSignature`, `enforceScope`, `InvalidRegistrationError`, `OnChainVerificationError`, `InvalidVoucherSignatureError`, `HistoricalV1MigrationRequiredError`, `LiveSessionExistsError`, and `OnChainLedgerSnapshot`.
+
+
 ### Migrating to 6.0.0
 
 1. Install the current tested pair: `npm install @dexterai/x402 @dexterai/vault`.
@@ -407,7 +407,7 @@ Endpoints paid through the facilitator are auto-discovered, named, and quality-t
 
 Two changes, both about packaging and the passkey signer — the payment path itself is unchanged.
 
-1. **`@dexterai/vault` became a peer dependency** in v5, rather than a bundled dependency. Current v6 consumers must install `@dexterai/vault@^0.44.0` alongside x402.
+1. **`@dexterai/vault` became a peer dependency** in v5, rather than a bundled dependency. 6.x releases before the move to the Dexter Account required `@dexterai/vault@^0.44.0` alongside x402.
 2. **The passkey signer contract is `signOperation(operationMessage)`**, replacing the old `sign(challenge)`. The adapter hands the signer the RAW operation message. A V7 signer must resolve the authoritative vault authorization nonce and build the canonical 200-byte challenge; bare `sha256(op)` is legacy-only and fails closed on V7. If you wrote a custom signer against `sign(challenge)`, pass the raw operation into Dexter's canonical challenge policy instead of accepting a caller-supplied challenge. Vault's browser signer and this package's `passkeySignerFromP256Keypair` node/agent signer already conform for the supported session operations.
 
 To pin the old surface, stay on `@dexterai/x402@^4`.
