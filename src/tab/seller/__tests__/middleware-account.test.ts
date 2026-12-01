@@ -1,0 +1,248 @@
+/**
+ * tabMiddleware on the Dexter Account, end to end over the in-memory kit
+ * fake: the 402, a real signed voucher, the meter, and on-chain billing with
+ * the seller's own billing key (prepareBillTab + the seller's sender).
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { tabChallengeMiddleware } from '../challenge';
+import { requireTab } from '../middleware';
+import { openSse } from '../meter';
+import { InMemoryChannelLedger } from '../channel-ledger';
+import { humanToAtomic, voucherToHeader, TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST } from '../../tab';
+import { setAccountTabsKitForTests, AccountTabsUnavailableError } from '../../account-tabs';
+import { resolveTabOffer } from '../../resolve';
+import { uninstallFakeKit } from '../../__tests__/fake-account-tabs';
+import { fakeReqRes, settle, sellerWorld } from './seller-harness';
+
+afterEach(() => {
+  uninstallFakeKit();
+  vi.restoreAllMocks();
+});
+
+const nowSec = () => BigInt(Math.floor(Date.now() / 1000));
+
+describe('tabMiddleware on an Account Tab', () => {
+  it('happy path: 402 names the offer -> voucher -> charge -> bill on chain at the threshold', async () => {
+    const world = sellerWorld();
+
+    // 1. The 402 carries the seller principal and its standing offer.
+    const challenge = tabChallengeMiddleware({
+      sellerPubkey: world.seller,
+      offer: world.offer,
+      network: 'solana:mainnet',
+      perUnit: '0.01',
+    });
+    const probe = fakeReqRes({});
+    challenge(probe.req, probe.res, vi.fn());
+    expect(probe.res.statusCode).toBe(402);
+    const offer = await resolveTabOffer('http://127.0.0.1:4455/paid', {}, (async () =>
+      new Response('{}', { status: 402, headers: { 'payment-required': probe.res.headers['PAYMENT-REQUIRED'] } })) as typeof fetch);
+    expect(offer.kind).toBe('offer');
+    if (offer.kind !== 'offer') return;
+    expect(offer.offer.payTo).toBe(world.seller);
+    expect(offer.offer.offer).toBe(world.offer);
+
+    // 2. A voucher for 0.05; the seller bills once 0.03 is delivered unbilled.
+    const ledger = new InMemoryChannelLedger();
+    const middleware = world.middleware({
+      ledger,
+      lockCadence: { thresholdAtomic: humanToAtomic('0.03'), onClose: false },
+    });
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(50_000, 1) });
+    const next = vi.fn();
+    await middleware(req, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+
+    const tab = requireTab(req);
+    expect(tab.channelId).toBe(world.tab);
+    expect(tab.cumulative()).toBe('0.05');
+    expect(tab.voucherKeyStatus).toBe('live');
+    expect(Buffer.from(tab.voucherKey)).toEqual(Buffer.from(world.buyer.publicKey));
+    expect(tab.sessionPublicKey).toBe(tab.voucherKey);
+
+    const meter = openSse(res, { tab, perUnit: '0.01' });
+    await meter.charge(); meter.send('a');
+    await meter.charge(); meter.send('b');
+    await settle();
+    expect(world.fake.sent).toHaveLength(0); // 0.02 delivered: below the threshold
+    await meter.charge(); meter.send('c');
+    await settle();
+
+    // 3. Billed on chain: the seller's billing key, the seller's fee payer,
+    //    the stored voucher; no facilitator.
+    expect(world.fake.sent).toEqual([{ purpose: 'bill-tab', kinds: ['bill'] }]);
+    const billCall = world.fake.calls.find((c) => c.method === 'prepareBillTab')!.input as any;
+    expect(billCall.billingKey).toBe(world.billingKey);
+    expect(billCall.payer).toBe(world.feePayer);
+    expect(billCall.finalBill).toBeUndefined();
+    expect(billCall.voucher.payload.cumulativeAmount).toBe('50000');
+    expect(world.fake.tabs.get(world.tab)!.frontier.price).toBe(50_000n);
+    expect((await ledger.get(world.tab))?.lastCrystallizedCumulativeAtomic).toBe('50000');
+    await meter.end();
+  });
+
+  it('amount-only default: the voucher carries quantities = [cumulativeAmount]', async () => {
+    const world = sellerWorld();
+    const voucher = await world.sign(12_345, 1);
+    expect(voucher.payload.quantities).toEqual(['12345']);
+    const ledger = new InMemoryChannelLedger();
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': voucherToHeader(voucher) });
+    await world.middleware({ ledger })(req, res, vi.fn());
+    expect((await ledger.get(world.tab))?.lastVoucher?.payload.quantities).toEqual(['12345']);
+  });
+
+  it('forward rule: a replayed or lower voucher is refused 402 non_monotonic', async () => {
+    const world = sellerWorld();
+    const middleware = world.middleware();
+    const first = fakeReqRes({ 'x-tab-voucher': await world.header(20_000, 2) });
+    await middleware(first.req, first.res, vi.fn());
+    first.res.emit('close');
+    await settle();
+
+    const replay = fakeReqRes({ 'x-tab-voucher': await world.header(10_000, 1) });
+    const next = vi.fn();
+    await middleware(replay.req, replay.res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(replay.res.statusCode).toBe(402);
+    expect(replay.res.body.reason).toBe('non_monotonic');
+  });
+
+  it('refuses a voucher below the billed frontier', async () => {
+    const world = sellerWorld({ frontier: { price: 30_000n, sequenceNumber: 3 } });
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(20_000, 2) });
+    await world.middleware()(req, res, vi.fn());
+    expect(res.statusCode).toBe(402);
+    expect(res.body.reason).toBe('non_monotonic');
+  });
+
+  it('refuses a voucher whose signature does not verify', async () => {
+    const world = sellerWorld();
+    const voucher = await world.sign(10_000, 1);
+    voucher.signature[0] ^= 0xff;
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': voucherToHeader(voucher) });
+    await world.middleware()(req, res, vi.fn());
+    expect(res.statusCode).toBe(402);
+    expect(res.body.reason).toBe('signature_invalid');
+  });
+
+  it('refuses a Tab that is not under this seller\'s offer', async () => {
+    const world = sellerWorld();
+    const otherOffer = world.fake.addOffer(world.seller);
+    const otherTab = world.fake.addTab({ seller: world.seller, offer: otherOffer, voucherKey: world.buyer.publicKey });
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(10_000, 1, otherTab) });
+    await world.middleware()(req, res, vi.fn());
+    expect(res.statusCode).toBe(402);
+    expect(res.body.reason).toBe('wrong_counterparty');
+  });
+
+  it('key stopping: admits the voucher and bills it at once, whatever the threshold', async () => {
+    const world = sellerWorld();
+    world.fake.setKeyStatus(world.tab, 'stopping', nowSec() + 600n);
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(40_000, 1) });
+    const next = vi.fn();
+    await world.middleware({ lockCadence: { thresholdAtomic: '999999999', onClose: false } })(req, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    const tab = requireTab(req);
+    expect(tab.voucherKeyStatus).toBe('stopping');
+    expect(tab.lastBillableAt).toBe(Number(nowSec() + 600n));
+    await settle();
+    expect(world.fake.sent).toEqual([{ purpose: 'bill-tab', kinds: ['bill'] }]);
+    expect(world.fake.tabs.get(world.tab)!.frontier.price).toBe(40_000n);
+  });
+
+  it('key stopped: refuses 402 voucher_key_stopped and bills nothing', async () => {
+    const world = sellerWorld();
+    world.fake.setKeyStatus(world.tab, 'stopped', nowSec() - 1n);
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(10_000, 1) });
+    const next = vi.fn();
+    await world.middleware()(req, res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(res.statusCode).toBe(402);
+    expect(res.body.reason).toBe('voucher_key_stopped');
+    expect(world.fake.sent).toHaveLength(0);
+  });
+
+  it('past the last billable moment: refuses even while the key reads stopping', async () => {
+    const world = sellerWorld();
+    world.fake.setKeyStatus(world.tab, 'stopping', nowSec() - 5n);
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(10_000, 1) });
+    await world.middleware()(req, res, vi.fn());
+    expect(res.statusCode).toBe(402);
+    expect(res.body.reason).toBe('voucher_key_stopped');
+  });
+
+  it('a lost bill reply is settled by reading the chain, never sent twice blind', async () => {
+    const world = sellerWorld();
+    const ledger = new InMemoryChannelLedger();
+    // The send lands on chain but its reply is lost.
+    const send = world.fake.send;
+    let lost = true;
+    const lossySend: typeof send = async (tx) => {
+      if (lost) {
+        lost = false;
+        await send(tx).catch(() => undefined);
+        throw new Error('timeout waiting for confirmation');
+      }
+      return send(tx);
+    };
+    const mw = world.middleware({ ledger, send: lossySend, lockCadence: { thresholdAtomic: '1', onClose: false } });
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(10_000, 1) });
+    await mw(req, res, vi.fn());
+    const meter = openSse(res, { tab: requireTab(req), perUnit: '0.01' });
+    await meter.charge(); meter.send('a');
+    await settle();
+    expect(world.fake.calls.some((c) => c.method === 'readTabBill')).toBe(true);
+    expect((await ledger.get(world.tab))?.lastCrystallizedCumulativeAtomic).toBe('10000');
+    expect(world.fake.calls.filter((c) => c.method === 'prepareBillTab')).toHaveLength(1);
+  });
+
+  it('resume: the billed frontier seeds delivered, so billed service is not budget again', async () => {
+    const world = sellerWorld({ frontier: { price: 30_000n, sequenceNumber: 3 } });
+    const ledger = new InMemoryChannelLedger();
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(40_000, 4) });
+    await world.middleware({ ledger })(req, res, vi.fn());
+    const tab = requireTab(req);
+    expect(tab.deliveredCumulative()).toBe('0.03');
+    const meter = openSse(res, { tab, perUnit: '0.01' });
+    await meter.charge();
+    await expect(meter.charge()).rejects.toThrow(/cumulative_exceeds_cap/);
+    expect((await ledger.get(world.tab))?.lastCrystallizedCumulativeAtomic).toBe('30000');
+  });
+
+  it('close request: sends the final bill and answers with it instead of running the route', async () => {
+    const world = sellerWorld();
+    const ledger = new InMemoryChannelLedger();
+    const middleware = world.middleware({ ledger });
+    const first = fakeReqRes({ 'x-tab-voucher': await world.header(25_000, 1) });
+    await middleware(first.req, first.res, vi.fn());
+    first.res.emit('close');
+    await settle();
+
+    const close = fakeReqRes({
+      'x-tab-voucher': await world.header(25_000, 1),
+      [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST,
+    });
+    const next = vi.fn();
+    await middleware(close.req, close.res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(close.res.statusCode).toBe(200);
+    expect(close.res.body).toEqual({ closed: true, settleTx: expect.stringMatching(/^sig-final-bill-/), settledAmountAtomic: '25000' });
+    const state = world.fake.tabs.get(world.tab)!;
+    expect(state.finalBilled).toBe(true);
+    expect(state.frontier.price).toBe(25_000n);
+  });
+
+  it('without @dexterai/account installed, a voucher request fails with the typed error naming the package', async () => {
+    const world = sellerWorld();
+    const header = await world.header(10_000, 1);
+    setAccountTabsKitForTests(null); // back to the real (absent) module
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': header });
+    const next = vi.fn();
+    await world.middleware()(req, res, next);
+    expect(next).toHaveBeenCalledTimes(1);
+    const error = next.mock.calls[0][0];
+    expect(error).toBeInstanceOf(AccountTabsUnavailableError);
+    expect(error.message).toContain('@dexterai/account/tabs');
+  });
+});

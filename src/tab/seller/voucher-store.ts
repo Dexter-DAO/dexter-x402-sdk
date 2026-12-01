@@ -21,51 +21,15 @@ import { join, dirname } from 'node:path';
 
 import type { VoucherStore } from './types';
 import type { SignedVoucher } from '../types';
+import { serializeSignedVoucher, deserializeSignedVoucher } from '../voucher-codec';
 
-// ── JSON serialization helpers ─────────────────────────────────────────
+// ── JSON serialization ─────────────────────────────────────────────────
 //
-// SignedVoucher contains Uint8Arrays which JSON.stringify won't serialize
-// usefully. We hex-encode on save, decode on load.
+// SignedVoucher carries Uint8Arrays; the shared voucher codec hex-encodes
+// them on save and checks every field on load.
 
-interface SerializedVoucher {
-  payload: SignedVoucher['payload'];
-  sessionPublicKey: string;
-  sessionRegistration: string;
-  sessionSignature: string;
-}
-
-function serialize(v: SignedVoucher): SerializedVoucher {
-  return {
-    payload: v.payload,
-    sessionPublicKey: bytesToHex(v.sessionPublicKey),
-    sessionRegistration: bytesToHex(v.sessionRegistration),
-    sessionSignature: bytesToHex(v.sessionSignature),
-  };
-}
-
-function deserialize(s: SerializedVoucher): SignedVoucher {
-  return {
-    payload: s.payload,
-    sessionPublicKey: hexToBytes(s.sessionPublicKey),
-    sessionRegistration: hexToBytes(s.sessionRegistration),
-    sessionSignature: hexToBytes(s.sessionSignature),
-  };
-}
-
-function bytesToHex(b: Uint8Array): string {
-  let out = '';
-  for (const x of b) out += x.toString(16).padStart(2, '0');
-  return out;
-}
-
-function hexToBytes(hex: string): Uint8Array {
-  if (hex.length % 2 !== 0) throw new Error(`hex length must be even, got ${hex.length}`);
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.substr(i * 2, 2), 16);
-  }
-  return out;
-}
+const serialize = serializeSignedVoucher;
+const deserialize = deserializeSignedVoucher;
 
 // ── In-memory store ────────────────────────────────────────────────────
 
@@ -97,8 +61,8 @@ export class FileVoucherStore implements VoucherStore {
   constructor(private readonly dir: string) {}
 
   private pathFor(channelId: string): string {
-    // Sanitize: channelId is a hex string in the SDK's defaults, but
-    // accept anything matching [a-z0-9_-]+ and reject the rest.
+    // Sanitize: channelId is a Tab address (base58) in the SDK's defaults,
+    // but accept anything matching [a-z0-9_-]+ and reject the rest.
     if (!/^[a-z0-9_-]+$/i.test(channelId)) {
       throw new Error(`unsafe channelId for filesystem: ${channelId}`);
     }
@@ -108,7 +72,7 @@ export class FileVoucherStore implements VoucherStore {
   async get(channelId: string): Promise<SignedVoucher | null> {
     try {
       const raw = await fs.readFile(this.pathFor(channelId), 'utf8');
-      return deserialize(JSON.parse(raw) as SerializedVoucher);
+      return deserialize(JSON.parse(raw));
     } catch (e: any) {
       if (e?.code === 'ENOENT') return null;
       throw e;

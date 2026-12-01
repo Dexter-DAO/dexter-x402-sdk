@@ -1,10 +1,11 @@
 /**
- * @dexterai/x402/tab/seller — types for the seller side of OTS tab streaming.
+ * @dexterai/x402/tab/seller: types for the seller side of a Tab.
  *
- * The seller middleware verifies vouchers locally (microsecond latency, no
- * chain calls) and demands a fresh session-signed voucher before delivering
- * each chunk. Voucher accumulation is internal; the seller's mental model
- * is "charge for what I serve."
+ * The middleware checks each voucher against the Tab on chain
+ * (`readTab` + `verifyTabVoucher` from `@dexterai/account/tabs`) and bills
+ * accepted vouchers on chain with the seller's own billing key. Voucher
+ * accumulation is internal; the seller's mental model is "charge for what I
+ * serve."
  */
 
 import type {
@@ -12,6 +13,7 @@ import type {
   HumanAmount,
   SignedVoucher,
   TabNetworkId,
+  VoucherKeyStatus,
 } from '../types';
 import type { ChannelLedger } from './channel-ledger';
 
@@ -31,10 +33,22 @@ export interface VoucherStore {
  * handler reads it to drive a metered stream.
  */
 export interface SellerTab {
+  /** The Tab's address (base58). */
   readonly channelId: string;
   readonly network: TabNetworkId;
-  /** The buyer's session pubkey for this tab (set by the first voucher). */
-  readonly sessionPublicKey: Uint8Array | null;
+  /** The key that signs this Tab's vouchers (the buyer operator's key). */
+  readonly voucherKey: Uint8Array;
+  /** @deprecated Use `voucherKey`; returns the same bytes. */
+  readonly sessionPublicKey: Uint8Array;
+  /**
+   * Whether `voucherKey` can still be billed against, as read from chain for
+   * this request. `stopping` means the buyer's owner stopped the key: the
+   * middleware has already billed this voucher, and vouchers stop being
+   * billable at `lastBillableAt`.
+   */
+  readonly voucherKeyStatus: VoucherKeyStatus;
+  /** Unix seconds: the last moment a voucher held on this Tab can be billed; null while the key is live. */
+  readonly lastBillableAt: number | null;
   /** Cumulative human amount already accepted via vouchers. */
   cumulative(): HumanAmount;
   /**
@@ -64,10 +78,6 @@ export interface TabMiddlewareOptions {
   perUnit: HumanAmount;
   /** Which network the seller accepts. */
   network: TabNetworkId;
-  /** When to settle on chain: at tab close (the common case) vs periodically. */
-  settle: 'on-close' | 'periodic';
-  /** Facilitator base URL. Default: DEFAULT_FACILITATOR_URL (https://x402.dexter.cash). */
-  facilitatorUrl?: string;
   /**
    * Durable per-channel state (latest voucher + delivered cumulative).
    * Default: in-memory (loses state on restart). Pass a FileChannelLedger or
@@ -107,29 +117,17 @@ export interface TabMiddlewareOptions {
    */
   maxPerVoucherAtomic?: AtomicAmount;
   /**
-   * Keyless crystallization cadence (Step-4 lock-mode). On the configured
-   * delivered-amount threshold — and at tab close — the meter POSTs the
-   * buyer's already-stored signed voucher to `${facilitatorUrl}/tab/lock`,
-   * crystallizing it into an on-chain LockedClaim. BEST-EFFORT: a failed
-   * crystallize never blocks or errors the seller's response; a missed lock
-   * just widens the seller's unsecured window (their risk dial).
+   * The seller's billing dial. The middleware bills the latest stored voucher
+   * on chain (`bill_tally`, signed by `billingKey`) when the delivered amount
+   * not yet billed reaches `thresholdAtomic`, and again when each response
+   * ends if `onClose` is on. Billing is best-effort and never blocks or fails
+   * a response: a missed bill only widens what the seller has delivered but
+   * not yet billed, and the next delivery retries. A bill whose reply was lost
+   * is settled by reading the chain (`readTabBill`), never sent twice blind.
    *
-   * ADVISORY as of 5.3.1: the protection cadence is becoming
-   * FACILITATOR-owned — a server-side engine that fires locks at the
-   * operator's on-chain intent knob (a penny) for every seller, whatever
-   * this client-side setting says. This cadence defers to that engine as it
-   * rolls out; until it is live on your facilitator, this setting is still
-   * your mid-stream protection, and it remains the seller's own
-   * lock-more-aggressively dial either way. A cadence-gated
-   * facilitator may refuse sub-threshold seller-initiated locks with
-   * `below_lock_cadence` — benign (the engine already protected you); the
-   * SDK records a gate-refused watermark so the same span is never
-   * re-attempted (see `ChannelLedgerEntry.gateRefusedCumulativeAtomic`).
-   *
-   * Defaults when omitted: `{ thresholdAtomic: humanToAtomic('0.10'),
-   * onClose: true }`. Set `thresholdAtomic` higher to crystallize less often
-   * (cheaper, wider window) or lower to lock more aggressively. Set
-   * `onClose: false` to skip the close-time lock.
+   * The Tab-ending final bill is separate: it is sent when the buyer asks for
+   * it (`x-tab-close`). Defaults: `{ thresholdAtomic: humanToAtomic('0.10'),
+   * onClose: true }`.
    */
   lockCadence?: { thresholdAtomic?: string; onClose?: boolean };
 }
@@ -160,16 +158,13 @@ export class InvalidVoucherError extends Error {
   constructor(
     public readonly reason:
       | 'signature_invalid'
-      | 'registration_invalid'
       | 'cap_exceeded'
-      | 'session_expired'
+      | 'tab_expired'
+      | 'tab_closed'
       | 'wrong_counterparty'
       | 'non_monotonic'
-      | 'wire_version_mismatch'
-      | 'reservation_mismatch'
-      | 'voucher_already_covered'
-      | 'reservation_proof_missing'
-      | 'reservation_proof_invalid'
+      | 'voucher_key_stopped'
+      | 'voucher_refused'
       | 'channel_busy',
     detail?: string,
   ) {
