@@ -258,14 +258,18 @@ describe('tabMiddleware on an Account Tab', () => {
     expect(world.fake.sent).toHaveLength(0);
   });
 
-  it('without send, bills through the kit\'s ready sender for (rpc, feePayer)', async () => {
+  it('send is required: without it, construction fails and names createTabSender', () => {
     const world = sellerWorld();
-    const middleware = world.middleware({ send: undefined, billBeforeDeliveryAtomic: '1' });
+    expect(() => world.middleware({ send: undefined as never }))
+      .toThrow('send: createTabSender({ rpc, feePayer }) from @dexterai/account/tabs');
+  });
+
+  it('bills through the seller\'s ready sender, built with its own fee payer', async () => {
+    const world = sellerWorld();
     const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(10_000, 1) });
-    await middleware(req, res, vi.fn());
-    expect(world.fake.senders).toHaveLength(1);
-    expect(world.fake.senders[0].feePayer).toBe(world.feePayer);
-    expect(world.fake.sent).toEqual([{ purpose: 'bill-tab', kinds: ['bill'] }]);
+    await world.middleware({ billBeforeDeliveryAtomic: '1' })(req, res, vi.fn());
+    expect(world.fake.senders.map((s) => s.feePayer)).toEqual([world.feePayer]);
+    expect(world.fake.feePayers).toEqual([{ purpose: 'bill-tab', feePayer: world.feePayer }]);
   });
 
   it.each([

@@ -371,32 +371,39 @@ export function createFakeKit(options: FakeKitOptions = {}) {
       return { instructions: [linkClose, tabClose] };
     },
 
-    createTabSender(input) {
-      senders.push({ feePayer: input.feePayer });
-      // The kit's TabSender reads only instructions and purpose.
-      return ({ instructions, purpose }) => send({ rpc: input.rpc, instructions, feePayer: input.feePayer, purpose: purpose as never });
-    },
   };
 
   let signatureCounter = 0;
   const feePayers: { purpose: string; feePayer: TabSigner }[] = [];
-  const send: TabTransactionSender = async ({ instructions, purpose, feePayer }) => {
-    feePayers.push({ purpose, feePayer });
-    const kinds = (instructions as FakeInstruction[]).map((i) => i.kind);
-    const refusalNow = sendRefusals.shift();
-    if (refusalNow) {
-      if (refusalNow.landed) for (const instruction of instructions as FakeInstruction[]) instruction.apply();
-      throw Object.assign(new Error(refusalNow.code), { code: refusalNow.code, signature: `sig-refused-${refusalNow.code}` });
-    }
-    for (const instruction of instructions as FakeInstruction[]) instruction.apply();
-    sent.push({ purpose, kinds });
-    signatureCounter += 1;
-    return `sig-${purpose}-${signatureCounter}`;
+  /**
+   * Stand-in for the kit's exported `createTabSender({ rpc, feePayer })`: the
+   * sender the caller builds and passes as `send`. It signs with `feePayer`.
+   */
+  const createTabSender = (input: { rpc: object; feePayer: TabSigner }): TabTransactionSender => {
+    senders.push({ feePayer: input.feePayer });
+    return async ({ instructions, purpose }) => {
+      const label = purpose ?? 'unlabelled';
+      feePayers.push({ purpose: label, feePayer: input.feePayer });
+      const kinds = (instructions as FakeInstruction[]).map((i) => i.kind);
+      const refusalNow = sendRefusals.shift();
+      if (refusalNow) {
+        if (refusalNow.landed) for (const instruction of instructions as FakeInstruction[]) instruction.apply();
+        throw Object.assign(new Error(refusalNow.code), { code: refusalNow.code, signature: `sig-refused-${refusalNow.code}` });
+      }
+      for (const instruction of instructions as FakeInstruction[]) instruction.apply();
+      sent.push({ purpose: label, kinds });
+      signatureCounter += 1;
+      return `sig-${label}-${signatureCounter}`;
+    };
   };
+  /** A ready sender with a default fee payer, for tests that don't look at fees. */
+  const send = createTabSender({ rpc: {}, feePayer: { address: '11111111111111111111111111111111' } });
+  senders.length = 0;
 
   return {
     kit,
     send,
+    createTabSender,
     tabs,
     offers,
     sendRefusals,

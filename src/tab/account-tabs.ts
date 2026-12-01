@@ -406,30 +406,12 @@ export interface AccountTabsKit {
     abortSignal?: AbortSignal;
   }): Promise<PreparedRequestTabClose>;
 
-  /**
-   * The ready sender (`tab-sender.ts`; CREDIT SEAT 2: nobody writes one). Each
-   * call builds one native v1 transaction, signs it with the fee payer and
-   * every signer its instructions carry, sends and rebroadcasts it, and
-   * resolves with its signature at `commitment` (`'confirmed'` by default).
-   * Refusals are coded Errors carrying `signature`: `TAB_SEND_REFUSED`,
-   * `TAB_SEND_FAILED`, `TAB_SEND_EXPIRED`.
-   */
-  createTabSender(input: {
-    rpc: TabsRpc;
-    feePayer: TabSigner;
-    commitment?: 'confirmed' | 'finalized';
-    priorityFeeLamports?: bigint;
-    pollMs?: number;
-  }): KitTabSender;
 }
 
-/** The kit's `TabSender`. `purpose` is a label only. */
-export type KitTabSender = (transaction: { instructions: readonly TabInstruction[]; purpose?: string }) => Promise<string>;
-
 /**
- * The kit sender's refusal codes. Each means "not known to have landed": a
- * caller that may have landed something reads the chain before treating it
- * as unsent (for a bill, `readTabBill`).
+ * The refusal codes of the kit's ready sender (`createTabSender`). Each
+ * means "not known to have landed": a caller that may have landed something
+ * reads the chain before treating it as unsent (for a bill, `readTabBill`).
  * - `TAB_SEND_REFUSED`: the node refused it before it ran (preflight included).
  * - `TAB_SEND_FAILED`: it ran and failed.
  * - `TAB_SEND_EXPIRED`: its blockhash expired without it being seen.
@@ -442,21 +424,30 @@ export type TabSendRefusalCode = 'TAB_SEND_REFUSED' | 'TAB_SEND_FAILED' | 'TAB_S
 export type TabTransactionPurpose = 'open-tab' | 'bill-tab' | 'final-bill' | 'end-tab' | 'close-tab';
 
 /**
- * Lands one transaction and resolves with its signature once confirmed. The
- * kit's preparations never sign or send; the signers they were given are
- * embedded in the instructions. When the caller passes no sender, x402 uses
- * the kit's `createTabSender({ rpc, feePayer })`, adapted to this shape (it
- * reads only `instructions` and `purpose`). A thrown error, the kit's
- * `TAB_SEND_REFUSED` / `TAB_SEND_FAILED` / `TAB_SEND_EXPIRED` included, means
- * "not known to have landed": x402 then reads the chain (`readTabBill`)
- * before treating a bill as unsent.
+ * Lands one transaction and resolves with its signature once confirmed: the
+ * kit's `TabSender`. Required on both sides, and nobody writes one (CREDIT
+ * SEAT 2, ruling 4): pass `send: createTabSender({ rpc, feePayer })` from
+ * `@dexterai/account/tabs`, with the same fee payer you give x402. It signs
+ * with that fee payer and every signer the instructions carry. A thrown
+ * error, `TAB_SEND_REFUSED` / `TAB_SEND_FAILED` / `TAB_SEND_EXPIRED`
+ * included, means "not known to have landed": x402 then reads the chain
+ * (`readTabBill`) before treating a bill as unsent.
  */
 export type TabTransactionSender = (transaction: {
-  rpc: TabsRpc;
   instructions: readonly TabInstruction[];
-  feePayer: TabSigner;
-  purpose: TabTransactionPurpose;
+  purpose?: TabTransactionPurpose | (string & {});
 }) => Promise<string>;
+
+/** The error x402 throws when a Tab call is given no `send`. */
+export const MISSING_TAB_SENDER =
+  'send is required: pass send: createTabSender({ rpc, feePayer }) from @dexterai/account/tabs ' +
+  '(the kit\'s ready sender; nobody writes one)';
+
+/** Refuse a missing or non-function `send`, pointing at `createTabSender`. */
+export function requireTabSender(send: unknown): TabTransactionSender {
+  if (typeof send !== 'function') throw new TypeError(MISSING_TAB_SENDER);
+  return send as TabTransactionSender;
+}
 
 // ── Conversion between x402's wire voucher and the kit's ────────────────
 
@@ -534,9 +525,7 @@ export function addressBytes(address: TabAddress): Uint8Array {
  * The kit as x402 calls it: the same functions, with vouchers in x402's wire
  * form. The only place the two voucher forms meet.
  */
-export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVoucher' | 'verifyTabVoucher' | 'prepareBillTab' | 'createTabSender'> {
-  /** The kit's ready sender, adapted to x402's `TabTransactionSender`. */
-  createTabSender(input: { rpc: TabsRpc; feePayer: TabSigner }): TabTransactionSender;
+export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVoucher' | 'verifyTabVoucher' | 'prepareBillTab'> {
   readTabBill(rpc: TabsRpc, tab: TabAddress, voucher: SignedVoucher): Promise<'recorded' | 'unobserved'>;
   signTabVoucher(input: {
     tab: AccountTabState;
@@ -576,10 +565,6 @@ function adapt(kit: AccountTabsKit): TabsKit {
     prepareBillTab: (rpc, input) => kit.prepareBillTab(rpc, { ...input, voucher: toKitVoucher(input.voucher) }),
     prepareEndTab: (rpc, input) => kit.prepareEndTab(rpc, input),
     prepareCloseTab: (rpc, input) => kit.prepareCloseTab(rpc, input),
-    createTabSender: (input) => {
-      const kitSender = kit.createTabSender({ rpc: input.rpc, feePayer: input.feePayer });
-      return ({ instructions, purpose }) => kitSender({ instructions, purpose });
-    },
   };
 }
 

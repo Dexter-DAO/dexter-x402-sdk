@@ -34,6 +34,7 @@ import {
 } from './types';
 import {
   loadAccountTabs,
+  requireTabSender,
   type AccountTabState,
   type SignedVoucher,
   type TabSigner,
@@ -358,7 +359,7 @@ class TabImpl implements Tab {
       );
     }
     const prepared = await kit.prepareEndTab(rpc, { tab: this.channelId, payer: feePayer });
-    const settleTx = await send({ rpc, instructions: prepared.instructions, feePayer, purpose: 'end-tab' });
+    const settleTx = await send({ instructions: prepared.instructions, purpose: 'end-tab' });
     const after = await kit.readTab(rpc, this.channelId);
     return {
       settledAmount: atomicToHuman((after ?? state).spent.toString()),
@@ -470,13 +471,13 @@ export async function openTab(options: OpenTabOptions): Promise<Tab> {
   }
   const expiresAtUnix = Math.floor(Date.now() / 1000) + durationSec;
 
+  const send = requireTabSender(options.send);
   if (!options.numbers) {
     throw new Error('openTab needs numbers: a durable order-number store (never an in-memory one)');
   }
   const kit = await loadAccountTabs();
   const { rpc, account } = options;
   const feePayer = options.feePayer ?? account.operatorKey;
-  const send = options.send ?? kit.createTabSender({ rpc, feePayer });
 
   // Refuse an offer this handle cannot serve before anything is sent.
   const offerRecord = await kit.readTabOffer(rpc, offer);
@@ -512,9 +513,9 @@ export async function openTab(options: OpenTabOptions): Promise<Tab> {
     // A long price list grows the tally book first: those transactions land
     // in order before the commit.
     for (const instructions of preparation.before ?? []) {
-      await send({ rpc, instructions, feePayer, purpose: 'open-tab' });
+      await send({ instructions, purpose: 'open-tab' });
     }
-    await send({ rpc, instructions: preparation.instructions, feePayer, purpose: 'open-tab' });
+    await send({ instructions: preparation.instructions, purpose: 'open-tab' });
   }
 
   const chain = await kit.readTab(rpc, preparation.tab);

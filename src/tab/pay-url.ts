@@ -26,8 +26,8 @@ export interface PayUrlWithTabOptions {
   account: OpenTabOptions['account'];
   /** A `@solana/kit` RPC for the kit's reads. */
   rpc: OpenTabOptions['rpc'];
-  /** Lands the commit. Default: the kit's `createTabSender({ rpc, feePayer })`. */
-  send?: OpenTabOptions['send'];
+  /** Required: `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`. */
+  send: OpenTabOptions['send'];
   /** Max single-voucher spend (human units). Quotes above this are refused. */
   perUnitCap: HumanAmount;
   /** The cap of a Tab this call opens (human units). */

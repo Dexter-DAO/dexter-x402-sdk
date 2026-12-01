@@ -40,6 +40,7 @@ export interface TabOrExactConfig {
   /** Pays the tab rail's bill fees. */
   feePayer: TabMiddlewareConfig['feePayer'];
   /** Lands the tab rail's bills. */
+  /** Required: `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`. */
   send: TabMiddlewareConfig['send'];
   /** Seller address: the tab rail's principal and the exact rail's payTo. */
   sellerPubkey: string | PublicKey;

@@ -53,7 +53,7 @@ const { result, tab } = await payUrlWithTab(
     account,                                     // principal, operator, permission, operator key
     rpc,                                         // a @solana/kit RPC
     numbers,                                     // a durable order-number store (file or database)
-    send: createTabSender({ rpc, feePayer }),    // the default when omitted
+    send: createTabSender({ rpc, feePayer }),    // required; the kit's ready sender
     perUnitCap: '0.01',
     totalCap: '1.00',
     tabs,
@@ -80,7 +80,7 @@ npm install @dexterai/x402 @dexterai/account
 
 A buyer needs a Dexter Account with an operator: the principal, the operator, the operator's permission and the operator key that signs. A passkey owner approves that permission once, when it is granted; no passkey prompt happens per Tab.
 
-Two more things go with every `openTab`. `numbers` is the kit's order-number store, and it must be durable (a file or database store, never an in-memory one): it is what stops a crash between preparing and landing the commit from opening a second Tab when you retry. `send` lands each prepared transaction; leave it out and x402 uses the kit's ready sender, `createTabSender({ rpc, feePayer })`, so nobody writes one.
+Two more things go with every `openTab`. `numbers` is the kit's order-number store, and it must be durable (a file or database store, never an in-memory one): it is what stops a crash between preparing and landing the commit from opening a second Tab when you retry. `send` is required and lands each prepared transaction. Nobody writes one: pass `send: createTabSender({ rpc, feePayer })`, imported from `@dexterai/account/tabs`, with the same fee payer you give x402. A call without it fails with an error naming `createTabSender`.
 
 Without `@dexterai/account` installed, every Tab call fails with `AccountTabsUnavailableError`, which names the package.
 
@@ -131,7 +131,7 @@ app.get('/paid/tick',
     offer,                  // the standing offer from prepareSellerTabSetup
     billingKey,             // signs bills
     feePayer,               // pays bill and close fees
-    send: createTabSender({ rpc, feePayer }),   // the default when omitted
+    send: createTabSender({ rpc, feePayer }),   // required; the kit's ready sender
     network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
     perUnit: '0.01',
     ledger,

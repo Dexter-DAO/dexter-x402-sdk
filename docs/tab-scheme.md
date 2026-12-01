@@ -2,6 +2,8 @@
 
 This is the wire specification of x402's `tab` scheme as `@dexterai/x402/tab` and `@dexterai/x402/tab/seller` implement it. A Tab is a ClaimsCore Running Tab on the Dexter Account: the buyer's operator opens it with one commit under the seller's standing offer, the Tab's voucher key signs cumulative vouchers, and the seller bills them on chain with its own billing key. No facilitator signs or sends any step.
 
+Both sides land their transactions through the kit's ready sender, passed as one required line: `send: createTabSender({ rpc, feePayer })`, imported from `@dexterai/account/tabs`. Nobody writes a sender.
+
 ## The 402 tab entry
 
 A seller answers an unpaid request with a standard x402 v2 `402`. Its `PAYMENT-REQUIRED` header carries one `accepts` entry with `scheme: "tab"`:

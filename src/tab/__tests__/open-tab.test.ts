@@ -119,13 +119,23 @@ describe('openTab', () => {
     expect(fake.calls).toHaveLength(0);
   });
 
-  it('without send, lands the commit through the kit\'s ready sender for (rpc, feePayer)', async () => {
+  it('send is required: without it, openTab refuses before any kit call and names createTabSender', async () => {
     const opts = options();
     delete (opts as Partial<OpenTabOptions>).send;
+    const error = await openTab(opts).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TypeError);
+    expect((error as Error).message).toContain('send: createTabSender({ rpc, feePayer }) from @dexterai/account/tabs');
+    expect(fake.calls).toHaveLength(0);
+    expect(fake.sent).toHaveLength(0);
+  });
+
+  it('lands the commit with the caller\'s ready sender, called with only { instructions, purpose }', async () => {
+    const calls: unknown[] = [];
+    const opts = options({ send: async (transaction) => { calls.push(transaction); return fake.send(transaction); } });
     await openTab(opts);
-    expect(fake.senders).toHaveLength(1);
-    expect(fake.senders[0].feePayer).toBe(opts.account.operatorKey);
-    expect(fake.sent.map((t) => t.purpose)).toEqual(['open-tab']);
+    expect(calls).toHaveLength(1);
+    expect(Object.keys(calls[0] as object).sort()).toEqual(['instructions', 'purpose']);
+    expect((calls[0] as { purpose: string }).purpose).toBe('open-tab');
   });
 
   it('passes an explicit lender through as the other funding case', async () => {

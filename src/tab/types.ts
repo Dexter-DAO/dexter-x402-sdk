@@ -141,10 +141,12 @@ export interface OpenTabOptions {
   /** A `@solana/kit` RPC for the kit's reads. */
   rpc: TabsRpc;
   /**
-   * Lands the commit (and, after expiry, the end). Default: the kit's ready
-   * sender, `createTabSender({ rpc, feePayer })`. Nobody needs to write one.
+   * Required. Lands the commit (and, after expiry, the end):
+   * `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`,
+   * with the same fee payer as `feePayer` (the operator key when that is
+   * omitted). Nobody writes one.
    */
-  send?: TabTransactionSender;
+  send: TabTransactionSender;
   /** Network the Tab lives on. `'solana:mainnet'`. */
   network: TabNetworkId;
   /** The seller's principal address (the 402's `payTo`). */

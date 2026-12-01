@@ -47,7 +47,7 @@ import { toAtomicUnits, fromAtomicUnits } from '@dexterai/x402/utils';
 
 ## Tabs (buyer)
 
-A Tab is a Running Tab on the Dexter Account. The buyer's operator opens it with one commit under the seller's standing offer; the operator key signs every voucher; the seller bills on chain with its own billing key. The kit (`@dexterai/account/tabs`) prepares each transaction and never sends one; x402 lands them with the kit's ready sender, `createTabSender({ rpc, feePayer })`, unless you pass your own `send`.
+A Tab is a Running Tab on the Dexter Account. The buyer's operator opens it with one commit under the seller's standing offer; the operator key signs every voucher; the seller bills on chain with its own billing key. The kit (`@dexterai/account/tabs`) prepares each transaction and never sends one; you pass the kit's ready sender as `send: createTabSender({ rpc, feePayer })` (from `@dexterai/account/tabs`), and x402 lands each prepared transaction through it. `send` is required on both sides; nobody writes one, and a call without it fails with an error naming `createTabSender`.
 
 ### `openTab(options) → Promise<Tab>`
 
@@ -55,7 +55,7 @@ A Tab is a Running Tab on the Dexter Account. The buyer's operator opens it with
 |---|---|---|
 | `account` | `TabAccount` | `{ principal, operator, mandate, operatorKey }`: the buyer's principal, the operator, the operator's permission, and the operator key signer |
 | `rpc` | `TabsRpc` | A `@solana/kit` RPC |
-| `send` | `TabTransactionSender` | Optional. Lands a prepared transaction and returns its signature. Default: the kit's `createTabSender({ rpc, feePayer })` |
+| `send` | `TabTransactionSender` | Required: `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`, with the same fee payer as `feePayer` (the operator key when omitted). Lands a prepared transaction and returns its signature |
 | `network` | `'solana:mainnet'` | |
 | `seller` | `string` | The seller's principal (the `402`'s `payTo`) |
 | `offer` | `string` | The seller's standing offer (the `402` tab entry's `extra.offer`) |
@@ -79,7 +79,7 @@ The returned `Tab`:
 
 ### `payUrlWithTab(url, init, opts) → Promise<{ result, tab }>`
 
-Opens (or reuses) a Tab with the seller and standing offer discovered from the URL's `402` challenge, and pays. `opts`: `{ account, rpc, numbers, perUnitCap, totalCap, tabs, send?, sessionDuration?, funding?, feePayer? }`. Reuse one `tabs` map across calls to keep a single open Tab per seller. A seller quote above `perUnitCap` is refused before any chain step.
+Opens (or reuses) a Tab with the seller and standing offer discovered from the URL's `402` challenge, and pays. `opts`: `{ account, rpc, numbers, send, perUnitCap, totalCap, tabs, sessionDuration?, funding?, feePayer? }`, with `send: createTabSender({ rpc, feePayer })`. Reuse one `tabs` map across calls to keep a single open Tab per seller. A seller quote above `perUnitCap` is refused before any chain step.
 
 ```ts
 import { payUrlWithTab } from '@dexterai/x402/tab';
@@ -143,7 +143,7 @@ app.get('/paid/tick',
     offer,                  // the standing offer
     billingKey,             // signs bills
     feePayer,               // pays bill fees
-    send: createTabSender({ rpc, feePayer }),   // the default when omitted
+    send: createTabSender({ rpc, feePayer }),   // required; the kit's ready sender
     network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
     perUnit: '0.01',
     ledger,
@@ -214,7 +214,7 @@ For a tab-only endpoint, compose the two middlewares directly: `tabChallengeMidd
 | `offer` | `string` | The standing offer. Every Tab served must be under it |
 | `billingKey` | `TabSigner` | The seller's billing key; signs every bill |
 | `feePayer` | `TabSigner` | Pays bill fees |
-| `send` | `TabTransactionSender` | Optional. Default: the kit's `createTabSender({ rpc, feePayer })` |
+| `send` | `TabTransactionSender` | Required: `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`, with the same `feePayer`. Any failed send is checked with `readTabBill` before a bill is treated as unsent |
 | `perUnit`, `network` | | Price per unit and network |
 | `ledger`, `ledgerSafetyMode`, `leaseTtlMs` | | Durable channel state and its safety contract (above) |
 | `maxPerVoucherAtomic` | `AtomicAmount` | Largest single voucher increment accepted. Default 100 × `perUnit` |
@@ -386,7 +386,7 @@ Tabs no longer use the Vault. `@dexterai/vault` is no longer a peer dependency; 
 
 Buyers:
 
-1. Replace `vault` with `account` (`{ principal, operator, mandate, operatorKey }`), and pass `rpc` and a durable `numbers` store (`send` is optional). Pass the seller's `offer` to `openTab`; `payUrlWithTab` reads it from the `402`.
+1. Replace `vault` with `account` (`{ principal, operator, mandate, operatorKey }`), and pass `rpc`, a durable `numbers` store and `send: createTabSender({ rpc, feePayer })`. Pass the seller's `offer` to `openTab`; `payUrlWithTab` reads it from the `402`.
 2. Remove `reserveFinalVoucherV2`, `revolvingCapacity`, `onLiveSession` and `facilitatorUrl`. Nothing is reserved per voucher: the whole cap is held when the Tab opens. A buyer can hold several Tabs with one seller.
 3. `funding` defaults to `'own'`. Catch `TabNeedsSetupError` for an account without its own line.
 4. `SessionScopeExceededError` is now `TabLimitExceededError`. `close()` asks the seller for its final bill and throws `TabCloseDeferredError` when it cannot close yet; `TabCloseResult.sessionRevoked` is gone and `endedBy` is new.
@@ -395,7 +395,7 @@ Buyers:
 Sellers:
 
 1. Approve `prepareSellerTabSetup` once (custody, billing key, price list, offer).
-2. Replace `connection` with `rpc`, and pass `offer`, `billingKey` and `feePayer` (and optionally `send`) to `tabMiddleware`/`tabOrExactMiddleware`, and `offer` to `tabChallengeMiddleware`. Drop `settle` and the tab rail's `facilitatorUrl` (the exact rail keeps it).
+2. Replace `connection` with `rpc`, and pass `offer`, `billingKey`, `feePayer` and `send: createTabSender({ rpc, feePayer })` to `tabMiddleware`/`tabOrExactMiddleware`, and `offer` to `tabChallengeMiddleware`. Drop `settle` and the tab rail's `facilitatorUrl` (the exact rail keeps it).
 3. `lockCadence` now drives on-chain bills from your billing key instead of facilitator locks. Bills at the threshold and at each response's end never end the Tab; the buyer's close request is always answered: with the final bill, or `nothing_to_bill` when everything is already billed. `onClose` governs only a seller-initiated final bill. `billBeforeDeliveryAtomic` is new.
 4. Ledger keys are Tab addresses and stored entries are version 2. Entries written by a pre-Account SDK are refused on read.
 

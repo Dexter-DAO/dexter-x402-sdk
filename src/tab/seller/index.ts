@@ -33,7 +33,7 @@
  *     rpc,            // a @solana/kit RPC
  *     billingKey,     // the seller's billing key signer
  *     feePayer,       // pays bill and close fees
- *     // send defaults to the kit's createTabSender({ rpc, feePayer })
+ *     send: createTabSender({ rpc, feePayer }), // from @dexterai/account/tabs
  *     perUnit: '0.00003',
  *     network: 'solana:mainnet',
  *     ledger,

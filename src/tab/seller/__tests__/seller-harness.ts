@@ -79,7 +79,7 @@ export function sellerWorld(
         offer,
         billingKey,
         feePayer,
-        send: fake.send,
+        send: fake.createTabSender({ rpc: {}, feePayer }),
         perUnit: '0.01',
         network: 'solana:mainnet',
         ledger: new InMemoryChannelLedger(),

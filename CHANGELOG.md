@@ -19,13 +19,13 @@ Not for publish: waits on `@dexterai/account/tabs` and its public availability.
 - `@dexterai/account` (`>=0.1.0-next.0`) is a new optional peer dependency. `@dexterai/vault` is no longer a peer
   or development dependency; nothing in the package imports it.
 - Buyer: `openTab` takes `account`, `rpc`, `numbers` (a durable order-number store, required) and `offer` in
-  place of `vault`; `send` is optional (default: the kit's `createTabSender({ rpc, feePayer })`); `funding`
+  place of `vault`, and a required `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`; `funding`
   defaults to `'own'`. `TabNeedsSetupError` (carrying the kit's steps), `TabOfferNotUsableError`,
   `TabLimitExceededError` and `TabCloseDeferredError` are new. `close()` asks the seller over HTTP
   (`x-tab-close: final-bill`) to send its final bill, or ends the Tab on chain once that can be sent after
   expiry. The wire is specified in `docs/tab-scheme.md`.
-- Seller: `tabMiddleware` and `tabOrExactMiddleware` take `rpc`, `offer`, `billingKey` and `feePayer` (`send`
-  optional). `lockCadence` drives on-chain bills: at the threshold as work is delivered and at each response's
+- Seller: `tabMiddleware` and `tabOrExactMiddleware` take `rpc`, `offer`, `billingKey`, `feePayer` and a
+  required `send: createTabSender({ rpc, feePayer })`. `lockCadence` drives on-chain bills: at the threshold as work is delivered and at each response's
   end, never ending the Tab. A buyer's `x-tab-close` is always answered (the final bill, or `nothing_to_bill`);
   `onClose` means "when the Tab is closed" and governs only a seller-initiated final bill (no such call yet).
   The middleware never lets the unbilled amount pass the Tab's tail (`TabState.tail`; 0 means every voucher is

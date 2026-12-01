@@ -19,7 +19,7 @@
  *   account: { principal, operator, mandate, operatorKey },
  *   rpc,                       // a @solana/kit RPC
  *   numbers,                   // a durable order-number store (never in-memory)
- *   // send defaults to the kit's createTabSender({ rpc, feePayer })
+ *   send: createTabSender({ rpc, feePayer }), // from @dexterai/account/tabs
  *   network: 'solana:mainnet',
  *   seller: 'DhP2eR7XGwsCFUxiYxkLBpzkmuyU1Cn9CGUVNkpBu1g7',
  *   offer: sellerOfferAddress, // from the seller's 402

@@ -51,6 +51,7 @@ import { TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST } from '../tab';
 import {
   addressBytes,
   kitRefusalCode,
+  requireTabSender,
   loadAccountTabs,
   type TabsKit,
   type AccountTabState,
@@ -85,10 +86,11 @@ export interface TabMiddlewareConfig extends TabMiddlewareOptions {
   /** Pays the bills' and closes' transaction fees. */
   feePayer: TabSigner;
   /**
-   * Lands a prepared transaction and returns its signature. Default: the
-   * kit's ready sender, `createTabSender({ rpc, feePayer })`.
+   * Required. Lands a prepared transaction and returns its signature:
+   * `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`,
+   * with the same `feePayer`. Nobody writes one.
    */
-  send?: TabTransactionSender;
+  send: TabTransactionSender;
 }
 
 /** Header the buyer sends with each paid request. Base64 JSON voucher envelope. */
@@ -392,19 +394,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
   if (!config.rpc || !config.billingKey || !config.feePayer) {
     throw new Error('tabMiddleware needs rpc, billingKey and feePayer');
   }
-  if (config.send !== undefined && typeof config.send !== 'function') {
-    throw new Error('tabMiddleware send must be a function when given');
-  }
-  // The kit's ready sender unless the seller passed one; created on first use
-  // because the kit loads lazily.
-  let defaultSender: TabTransactionSender | null = null;
-  const send: TabTransactionSender = async (transaction) => {
-    if (config.send) return config.send(transaction);
-    if (!defaultSender) {
-      defaultSender = (await loadAccountTabs()).createTabSender({ rpc: config.rpc, feePayer: config.feePayer });
-    }
-    return defaultSender(transaction);
-  };
+  const send = requireTabSender(config.send);
 
   const maxPerVoucherAtomic = config.maxPerVoucherAtomic
     ? BigInt(config.maxPerVoucherAtomic)
@@ -454,7 +444,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
         closesSent.delete(state.channelId);
         return;
       }
-      await send({ rpc: config.rpc, instructions: closes.instructions, feePayer: config.feePayer, purpose: 'close-tab' });
+      await send({ instructions: closes.instructions, purpose: 'close-tab' });
       console.info(`[tab/seller] closes sent channel=${state.channelId.slice(0, 12)}…`);
     })().catch((error) => {
       closesSent.delete(state.channelId);

@@ -125,9 +125,7 @@ export async function billTabNow(
       ...(finalBill ? { finalBill: true } : {}),
     });
     const signature = await context.send({
-      rpc: context.rpc,
       instructions: prepared.instructions,
-      feePayer: context.feePayer,
       purpose: finalBill ? 'final-bill' : 'bill-tab',
     });
     return finish({ billed: true, signature, billedCumulativeAtomic: voucher.payload.cumulativeAmount });
