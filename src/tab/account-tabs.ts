@@ -335,6 +335,34 @@ export interface PreparedTabStep {
   instructions: readonly TabInstruction[];
 }
 
+/**
+ * Who ends a Running Tab on the seller's side (the kit's `TabSellerEnder`):
+ * the billing key, the seller principal's native owner, or its passkey owner.
+ */
+export type TabSellerEnder = { billingKey: TabSigner } | { owner: TabSigner } | { passkey: object };
+
+/** The kit's `PrepareEndTabBySellerInput`. */
+export interface PrepareEndTabBySellerInput {
+  tab: TabAddress;
+  /** Pays the fees. The end creates nothing. */
+  payer: TabSigner;
+  by: TabSellerEnder;
+  /** The seller's latest voucher; billed FIRST (not final) when past the billed frontier. */
+  voucher?: KitSignedVoucher;
+  /** Bills `voucher` when `by` isn't `{ billingKey }`. */
+  billingKey?: TabSigner;
+  serviceWithoutPool?: boolean;
+  abortSignal?: AbortSignal;
+}
+
+/** The kit's `PreparedEndTabBySeller`. */
+export type PreparedEndTabBySeller =
+  | { status: 'prepared'; path: 'billing-key' | 'owner'; transactions: readonly (readonly TabInstruction[])[];
+      bill?: PreparedTabBill['step']; tab: AccountTabState }
+  | { status: 'approval'; path: 'passkey'; before: readonly (readonly TabInstruction[])[]; preparation: object;
+      bill?: PreparedTabBill['step']; tab: AccountTabState }
+  | { status: 'ended'; tab: AccountTabState };
+
 /** Who asks to close (the kit's `TabCloseRequester`). */
 export type TabCloseRequester = { operator: TabSigner } | { owner: TabSigner } | { passkey: object };
 
@@ -395,6 +423,19 @@ export interface AccountTabsKit {
    */
   prepareCloseTab(rpc: TabsRpc, input: { tab: TabAddress }): Promise<PreparedTabStep>;
   /**
+   * The seller's end of a Running Tab (CREDIT SEAT 2, ruling 8): the seller
+   * may end its Tab at any time, with no grace. A voucher past the billed
+   * frontier is billed first (not final), then the Tab ends; with nothing
+   * unbilled it is just the end. `transactions` land in order; `'ended'`
+   * means nothing to send. Refusals: `TAB_NOT_RUNNING_TAB`,
+   * `TAB_NOT_THIS_SELLER`, `TAB_BILLING_KEY_REQUIRED`.
+   *
+   * Optional: the types are exported from the kit's `./tabs`, the body and
+   * the program instruction (`end_running_tab_by_seller`) are not on a served
+   * build yet. x402 uses it only when the loaded module exports it.
+   */
+  prepareEndTabBySeller?(rpc: TabsRpc, input: PrepareEndTabBySellerInput): Promise<PreparedEndTabBySeller>;
+  /**
    * The buyer's on-chain close request (`request_tab_close`). Declared for a
    * later kit version and UNUSED by x402: the instruction exists only on
    * `wip/buyer-close-20261130`, not on integration or any served validator.
@@ -421,7 +462,7 @@ export type TabSendRefusalCode = 'TAB_SEND_REFUSED' | 'TAB_SEND_FAILED' | 'TAB_S
 // ── Sending ─────────────────────────────────────────────────────────────
 
 /** What a transaction x402 lands does, for logs and the sender's policy. */
-export type TabTransactionPurpose = 'open-tab' | 'bill-tab' | 'final-bill' | 'end-tab' | 'close-tab';
+export type TabTransactionPurpose = 'open-tab' | 'bill-tab' | 'final-bill' | 'seller-end' | 'end-tab' | 'close-tab';
 
 /**
  * Lands one transaction and resolves with its signature once confirmed: the
@@ -525,7 +566,12 @@ export function addressBytes(address: TabAddress): Uint8Array {
  * The kit as x402 calls it: the same functions, with vouchers in x402's wire
  * form. The only place the two voucher forms meet.
  */
-export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVoucher' | 'verifyTabVoucher' | 'prepareBillTab'> {
+export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVoucher' | 'verifyTabVoucher' | 'prepareBillTab' | 'prepareEndTabBySeller'> {
+  /** Present only when the loaded kit exports it (feature detection, never a version check). */
+  prepareEndTabBySeller?(
+    rpc: TabsRpc,
+    input: Omit<PrepareEndTabBySellerInput, 'voucher'> & { voucher?: SignedVoucher },
+  ): Promise<PreparedEndTabBySeller>;
   readTabBill(rpc: TabsRpc, tab: TabAddress, voucher: SignedVoucher): Promise<'recorded' | 'unobserved'>;
   signTabVoucher(input: {
     tab: AccountTabState;
@@ -542,7 +588,16 @@ export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVo
 }
 
 function adapt(kit: AccountTabsKit): TabsKit {
+  const endBySeller = typeof kit.prepareEndTabBySeller === 'function' ? kit.prepareEndTabBySeller.bind(kit) : undefined;
   return {
+    ...(endBySeller
+      ? {
+          prepareEndTabBySeller: (rpc: TabsRpc, input: Omit<PrepareEndTabBySellerInput, 'voucher'> & { voucher?: SignedVoucher }) => {
+            const { voucher, ...rest } = input;
+            return endBySeller(rpc, { ...rest, ...(voucher ? { voucher: toKitVoucher(voucher) } : {}) });
+          },
+        }
+      : {}),
     TAB_AMOUNT_METER_ID: kit.TAB_AMOUNT_METER_ID,
     TAB_AMOUNT_METER: kit.TAB_AMOUNT_METER,
     isAmountOnlyTab: (tab) => kit.isAmountOnlyTab(tab),

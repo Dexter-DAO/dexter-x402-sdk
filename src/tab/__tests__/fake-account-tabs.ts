@@ -48,7 +48,7 @@ export function fakeSigner(): FakeSigner {
 export const fakeNumbers = (): object => ({ kind: 'durable-number-store' });
 
 interface FakeInstruction {
-  kind: 'open' | 'bill' | 'final-bill' | 'end' | 'close';
+  kind: 'open' | 'bill' | 'final-bill' | 'end' | 'seller-end' | 'close';
   apply(): void;
 }
 
@@ -70,6 +70,11 @@ export interface FakeKitOptions {
   settleOnFinalBill?: boolean;
   /** prepareCloseTab throws. */
   failCloses?: boolean;
+  /**
+   * Export prepareEndTabBySeller (ruling 8), as a newer kit does; with
+   * `refuse`, it throws that coded refusal. Absent: today's kit, without it.
+   */
+  sellerEnd?: true | { refuse: 'TAB_NOT_RUNNING_TAB' | 'TAB_NOT_THIS_SELLER' | 'TAB_BILLING_KEY_REQUIRED' };
 }
 
 export function createFakeKit(options: FakeKitOptions = {}) {
@@ -373,6 +378,37 @@ export function createFakeKit(options: FakeKitOptions = {}) {
 
   };
 
+  // A newer kit exports the seller's end; today's does not (feature detection).
+  const sellerEnded = new Set<string>();
+  if (options.sellerEnd) {
+    const sellerEnd = options.sellerEnd;
+    kit.prepareEndTabBySeller = async (_rpc, input) => {
+      calls.push({ method: 'prepareEndTabBySeller', input });
+      if (typeof sellerEnd === 'object') throw refusal(sellerEnd.refuse);
+      const state = tabs.get(input.tab)!;
+      if (sellerEnded.has(input.tab) || state.finalBilled) return { status: 'ended', tab: clone(state) };
+      const transactions: FakeInstruction[][] = [];
+      let bill: { segment: number; price: bigint; increase: bigint } | undefined;
+      const voucher = input.voucher;
+      if (voucher && voucher.payload.cumulativeAmount > state.frontier.price) {
+        if (!('billingKey' in input.by) && !input.billingKey) throw refusal('TAB_BILLING_KEY_REQUIRED');
+        const increase = voucher.payload.cumulativeAmount - state.frontier.price;
+        transactions.push([{ kind: 'bill', apply: () => applyBill(input.tab, voucher, false) }]);
+        bill = { segment: 0, price: voucher.payload.cumulativeAmount, increase };
+      }
+      transactions.push([{
+        kind: 'seller-end',
+        apply: () => {
+          const current = tabs.get(input.tab)!;
+          current.isOpen = false;
+          current.endSendableAt = 0n;
+          sellerEnded.add(input.tab);
+        },
+      }]);
+      return { status: 'prepared', path: 'billing-key', transactions, ...(bill ? { bill } : {}), tab: clone(state) };
+    };
+  }
+
   let signatureCounter = 0;
   const feePayers: { purpose: string; feePayer: TabSigner }[] = [];
   /**
@@ -407,6 +443,7 @@ export function createFakeKit(options: FakeKitOptions = {}) {
     tabs,
     offers,
     sendRefusals,
+    sellerEnded,
     feePayers,
     calls,
     sent,

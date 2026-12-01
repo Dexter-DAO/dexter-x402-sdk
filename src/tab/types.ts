@@ -106,10 +106,15 @@ export interface Tab {
 export interface TabCloseResult {
   /** Cumulative human amount the Tab's bills captured. */
   settledAmount: HumanAmount;
-  /** Signature of the seller's final bill, or of the end after expiry. */
+  /**
+   * Signature of the last transaction the close landed: the seller's final
+   * bill or end, or the end after expiry. Empty when the seller reports the
+   * Tab already ended.
+   */
   settleTx: string;
   /** How the Tab ended. */
-  endedBy: 'seller-final-bill' | 'end-after-expiry';
+  /** `'seller-closed'`: the seller's final bill or its end, on the buyer's request. */
+  endedBy: 'seller-closed' | 'end-after-expiry';
   /** Atomic gross captured, when the seller reports ClaimsCore's collection. */
   grossAmount?: string;
   /** Atomic fee deducted, when the seller reports ClaimsCore's collection. */
@@ -245,9 +250,12 @@ export class TabOfferNotUsableError extends Error {
 }
 
 /**
- * Thrown by close() when the seller did not send its final bill and the Tab
- * has not expired. The Tab stays open and its cap stays held until
- * `expiresAt`; call close() again after that to end it on chain.
+ * Thrown by close() when the Tab could not close now and has not expired.
+ * With a seller whose kit has the seller's end (ruling 8), that means only
+ * that the seller did not answer with a close. With a seller on a kit
+ * without it, it also covers a seller with nothing to bill. The Tab stays
+ * open and its cap stays held until `expiresAt`; call close() again after
+ * that to end it on chain.
  */
 export class TabCloseDeferredError extends Error {
   readonly code = 'tab_close_deferred';

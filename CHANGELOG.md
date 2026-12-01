@@ -31,8 +31,10 @@ Not for publish: waits on `@dexterai/account/tabs` and its public availability.
   The middleware never lets the unbilled amount pass the Tab's tail (`TabState.tail`; 0 means every voucher is
   billed before delivery, which is every paid request on today's programs). `billBeforeDeliveryAtomic` (new,
   default 0.10 USDC) is an extra before-delivery trigger; a failed before-delivery bill refuses the request with
-  `402 voucher_unbillable`. A close request with nothing unbilled gets no bill and the answer
-  `{ closed: false, reason: 'nothing_to_bill', endsAt }`. Once an ended Tab is `settled`, the middleware sends
+  `402 voucher_unbillable`. A close request is answered by the seller's end (`prepareEndTabBySeller`, ruling 8)
+  when the loaded kit exports it: it bills anything unbilled first, then ends the Tab. On a kit without it, a
+  close request with nothing unbilled gets no bill and the answer `{ closed: false, reason: 'nothing_to_bill',
+  endsAt }`. A buyer that signed nothing names its Tab in `x-tab-channel`. Once an ended Tab is `settled`, the middleware sends
   its closes (no payer; the seller's fee payer pays only the fee).
   `SellerTab.voucherKey` (an address), `voucherKeyStatus` and `billableUntil` are new; `sessionPublicKey` is a
   deprecated alias returning the voucher key's bytes. A stopped voucher key, one past `billableUntil`, or a

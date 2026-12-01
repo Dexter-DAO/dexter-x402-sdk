@@ -79,6 +79,7 @@ export {
   atomicToHuman,
   voucherToHeader,
   TAB_CLOSE_HEADER,
+  TAB_CHANNEL_HEADER,
   TAB_CLOSE_REQUEST,
 } from './tab';
 

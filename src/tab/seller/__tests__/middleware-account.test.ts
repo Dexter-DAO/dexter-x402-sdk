@@ -474,6 +474,116 @@ describe('tabMiddleware on an Account Tab', () => {
     expect((await ledger.get(world.tab))?.lastCrystallizedCumulativeAtomic).toBe('50000');
   });
 
+  describe('close request with a kit that exports prepareEndTabBySeller (ruling 8)', () => {
+    const closeWith = async (world: ReturnType<typeof sellerWorld>, headers: Record<string, string>) => {
+      const close = fakeReqRes({ ...headers, [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
+      const next = vi.fn();
+      await world.middleware()(close.req, close.res, next);
+      expect(next).not.toHaveBeenCalled();
+      await settle();
+      return close.res;
+    };
+
+    it('a forward voucher: bills it first (not final), then ends the Tab', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true } });
+      const res = await closeWith(world, { 'x-tab-voucher': await world.header(25_000, 1) });
+      expect(world.fake.sent).toEqual([
+        { purpose: 'seller-end', kinds: ['bill'] },
+        { purpose: 'seller-end', kinds: ['seller-end'] },
+      ]);
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toEqual({ closed: true, settleTx: expect.stringMatching(/^sig-seller-end-/), settledAmountAtomic: '25000' });
+      const input = world.fake.calls.find((c) => c.method === 'prepareEndTabBySeller')!.input as any;
+      expect(input.by).toEqual({ billingKey: world.billingKey });
+      expect(input.payer).toBe(world.feePayer);
+      expect(input.voucher.payload.cumulativeAmount).toBe(25_000n); // the kit's bigint voucher
+      const state = world.fake.tabs.get(world.tab)!;
+      expect(state.isOpen).toBe(false);
+      expect(state.finalBilled).toBe(false); // ended by the seller, not by a final bill
+      expect(state.frontier.price).toBe(25_000n);
+      expect(world.fake.calls.some((c) => c.method === 'prepareBillTab')).toBe(false);
+    });
+
+    it('nothing unbilled: just the end, and the close still succeeds', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true }, frontier: { price: 25_000n, sequenceNumber: 1 } });
+      const { fromKitVoucher } = await import('../../account-tabs');
+      const atFrontier = fromKitVoucher({
+        payload: { channelId: world.tab, cumulativeAmount: 25_000n, sequenceNumber: 1n, quantities: [25_000n], notAfter: 0n, reference: new Uint8Array(32) },
+        voucherKey: world.buyer.address,
+        signature: new Uint8Array(64),
+      });
+      const res = await closeWith(world, { 'x-tab-voucher': voucherToHeader(atFrontier) });
+      expect(world.fake.sent).toEqual([{ purpose: 'seller-end', kinds: ['seller-end'] }]);
+      expect(res.body).toEqual({ closed: true, settleTx: expect.stringMatching(/^sig-seller-end-/), settledAmountAtomic: '25000' });
+      const input = world.fake.calls.find((c) => c.method === 'prepareEndTabBySeller')!.input as any;
+      expect(input.voucher).toBeUndefined(); // nothing past the frontier to bill
+    });
+
+    it('\'ended\': nothing to send; the close answers closed with no transaction', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true } });
+      world.fake.sellerEnded.add(world.tab);
+      const res = await closeWith(world, { 'x-tab-voucher': await world.header(25_000, 1) });
+      expect(world.fake.sent).toHaveLength(0);
+      expect(res.body).toEqual({ closed: true, settleTx: '', settledAmountAtomic: '0' });
+    });
+
+    it('a buyer that signed nothing closes an unused Tab by naming it in x-tab-channel', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true } });
+      const res = await closeWith(world, { 'x-tab-channel': world.tab });
+      expect(res.body).toMatchObject({ closed: true, settledAmountAtomic: '0' });
+      expect(world.fake.sent).toEqual([{ purpose: 'seller-end', kinds: ['seller-end'] }]);
+    });
+
+    it('a used Tab is not ended on an unsigned request: 409 voucher_required', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true }, frontier: { price: 5_000n, sequenceNumber: 1 } });
+      const res = await closeWith(world, { 'x-tab-channel': world.tab });
+      expect(res.statusCode).toBe(409);
+      expect(res.body.error).toBe('voucher_required');
+      expect(world.fake.sent).toHaveLength(0);
+    });
+
+    it.each(['TAB_NOT_RUNNING_TAB', 'TAB_NOT_THIS_SELLER', 'TAB_BILLING_KEY_REQUIRED'] as const)(
+      'the kit\'s %s refusal surfaces plainly as 502 seller_end_refused with its code',
+      async (code) => {
+        const world = sellerWorld({ kit: { sellerEnd: { refuse: code } } });
+        const res = await closeWith(world, { 'x-tab-voucher': await world.header(25_000, 1) });
+        expect(res.statusCode).toBe(502);
+        expect(res.body).toMatchObject({ error: 'seller_end_refused', code });
+        expect(res.body.detail).toContain(code);
+        expect(world.fake.sent).toHaveLength(0);
+      },
+    );
+
+    it('a send that fails after the end landed is settled by preparing again (\'ended\')', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true } });
+      world.fake.sendRefusals.push({ code: 'TAB_SEND_EXPIRED', landed: true });
+      const res = await closeWith(world, { 'x-tab-channel': world.tab });
+      expect(res.statusCode).toBe(200);
+      expect(res.body).toMatchObject({ closed: true, settleTx: '' });
+      expect(world.fake.calls.filter((c) => c.method === 'prepareEndTabBySeller')).toHaveLength(2);
+    });
+
+    it('a send that fails without landing answers 502 seller_end_failed with the code', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true } });
+      world.fake.sendRefusals.push({ code: 'TAB_SEND_REFUSED', landed: false });
+      const res = await closeWith(world, { 'x-tab-channel': world.tab });
+      expect(res.statusCode).toBe(502);
+      expect(res.body).toMatchObject({ error: 'seller_end_failed', code: 'TAB_SEND_REFUSED' });
+      expect(world.fake.tabs.get(world.tab)!.isOpen).toBe(true);
+    });
+  });
+
+  describe('close request with today\'s kit (no prepareEndTabBySeller)', () => {
+    it('a buyer that signed nothing gets nothing_to_bill: the Tab ends at expiry', async () => {
+      const world = sellerWorld();
+      const close = fakeReqRes({ 'x-tab-channel': world.tab, [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
+      await world.middleware()(close.req, close.res, vi.fn());
+      expect(close.res.statusCode).toBe(200);
+      expect(close.res.body).toMatchObject({ closed: false, reason: 'nothing_to_bill' });
+      expect(world.fake.sent).toHaveLength(0);
+    });
+  });
+
   it('without @dexterai/account installed, a voucher request fails with the typed error naming the package', async () => {
     const world = sellerWorld();
     const header = await world.header(10_000, 1);

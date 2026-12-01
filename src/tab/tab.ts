@@ -60,6 +60,12 @@ const VOUCHER_HEADER = 'X-Tab-Voucher';
 export const TAB_CLOSE_HEADER = 'x-tab-close';
 export const TAB_CLOSE_REQUEST = 'final-bill';
 
+/**
+ * Names the Tab on a close request that carries no voucher (the buyer signed
+ * none). The value is the Tab's address.
+ */
+export const TAB_CHANNEL_HEADER = 'x-tab-channel';
+
 // ── The Tab runtime ────────────────────────────────────────────────────
 
 interface TabInternals {
@@ -296,18 +302,21 @@ class TabImpl implements Tab {
    * 1. Expired: end the Tab on chain (`prepareEndTab`, which anyone may send
    *    once `readTab` reports `endSendableAt` reached) and report what its
    *    bills captured.
-   * 2. A voucher was signed: POST it to the seller with `x-tab-close`. The
-   *    seller's middleware sends its final bill and answers with the result.
-   *    A final bill must be forward of what the Tab already billed, so when
-   *    the seller has billed everything it answers `nothing_to_bill` and
-   *    sends no bill; the Tab then ends at its expiry (anyone may end it on
-   *    chain from `endSendableAt`). A later kit version lets the seller end
-   *    the Tab right away in that case.
+   * 2. Otherwise POST a close request to the seller with `x-tab-close`,
+   *    carrying the last voucher (or, when none was signed, the Tab's address
+   *    in `x-tab-channel`). What the seller can do depends on its kit:
+   *    - with the seller's end (`prepareEndTabBySeller`, ruling 8) it bills
+   *      anything unbilled first and ends the Tab, so close() succeeds even
+   *      when nothing was signed or everything is already billed;
+   *    - without it, the seller can only send a final bill, which must be
+   *      forward of what the Tab already billed; with nothing unbilled it
+   *      answers `nothing_to_bill` and the Tab ends at its expiry (anyone may
+   *      end it on chain from `endSendableAt`).
    *
-   * When the seller does not send its final bill (or nothing was signed, so
-   * there is nothing to bill), close() throws {@link TabCloseDeferredError}
-   * and the handle stays open: the cap stays held until the Tab expires, and
-   * close() called after that ends it on chain.
+   * close() throws {@link TabCloseDeferredError}, and the handle stays open,
+   * when the seller does not answer with a close (or, with a seller on a kit
+   * without the seller's end, has nothing to bill): the cap stays held until
+   * the Tab expires, and close() called after that ends it on chain.
    */
   async close(): Promise<TabCloseResult> {
     this.beginOperation('close');
@@ -321,20 +330,18 @@ class TabImpl implements Tab {
         return result;
       }
 
-      if (!this.lastSignedVoucher) {
-        throw new TabCloseDeferredError(
-          this.internals.expiresAtUnix,
-          'this Tab has signed no voucher yet, so there is nothing for the seller to bill',
-        );
-      }
-
       if (!this.closeUrl) {
         throw new TabCloseDeferredError(
           this.internals.expiresAtUnix,
           'no seller URL is known for this Tab; pass closeUrl to openTab',
         );
       }
-      const result = await requestFinalBill(this.closeUrl, this.lastSignedVoucher, this.internals.expiresAtUnix);
+      const result = await requestSellerClose(
+        this.closeUrl,
+        this.lastSignedVoucher,
+        this.channelId,
+        this.internals.expiresAtUnix,
+      );
       this.closed = true;
       return result;
     } finally {
@@ -349,7 +356,7 @@ class TabImpl implements Tab {
     if (!state) throw new TabClosedError(this.channelId); // its closes already ran
     if (state.finalBilled) {
       // The seller's final bill already ended it.
-      return { settledAmount: atomicToHuman(state.spent.toString()), settleTx: '', endedBy: 'seller-final-bill' };
+      return { settledAmount: atomicToHuman(state.spent.toString()), settleTx: '', endedBy: 'seller-closed' };
     }
     const nowSec = BigInt(Math.floor(Date.now() / 1000));
     if (state.endSendableAt === 0n || nowSec < state.endSendableAt) {
@@ -369,20 +376,23 @@ class TabImpl implements Tab {
   }
 }
 
-/** Ask the seller to send its final bill for `voucher` and parse its answer. */
-async function requestFinalBill(
+/**
+ * Ask the seller to close the Tab (its final bill, or its end) and parse its
+ * answer. Carries the last voucher, or the Tab's address when none was signed.
+ */
+async function requestSellerClose(
   closeUrl: string,
-  voucher: SignedVoucher,
+  voucher: SignedVoucher | null,
+  channelId: string,
   expiresAtUnix: number,
 ): Promise<TabCloseResult> {
   let response: Response;
   try {
     response = await fetch(closeUrl, {
       method: 'POST',
-      headers: {
-        [VOUCHER_HEADER]: voucherToHeader(voucher),
-        [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST,
-      },
+      headers: voucher
+        ? { [VOUCHER_HEADER]: voucherToHeader(voucher), [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST }
+        : { [TAB_CHANNEL_HEADER]: channelId, [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST },
     });
   } catch (error) {
     throw new TabCloseDeferredError(expiresAtUnix, `close request failed: ${(error as Error)?.message ?? String(error)}`);
@@ -409,13 +419,14 @@ async function requestFinalBill(
   if (body?.closed === false && body.reason === 'nothing_to_bill') {
     throw new TabCloseDeferredError(
       expiresAtUnix,
-      'the seller had nothing unbilled, so it sent no final bill; everything this Tab signed is already billed',
+      voucher
+        ? 'the seller had nothing unbilled, so it sent no final bill; everything this Tab signed is already billed'
+        : 'this Tab has signed no voucher, and the seller cannot end it yet (its kit has no seller end)',
     );
   }
   if (
     body?.closed !== true
     || typeof body.settleTx !== 'string'
-    || body.settleTx.length === 0
     || typeof body.settledAmountAtomic !== 'string'
     || !/^\d+$/.test(body.settledAmountAtomic)
   ) {
@@ -424,7 +435,7 @@ async function requestFinalBill(
   const result: TabCloseResult = {
     settledAmount: atomicToHuman(body.settledAmountAtomic),
     settleTx: body.settleTx,
-    endedBy: 'seller-final-bill',
+    endedBy: 'seller-closed',
   };
   if (typeof body.grossAmount === 'string') result.grossAmount = body.grossAmount;
   if (typeof body.feeAmount === 'string') result.feeAmount = body.feeAmount;

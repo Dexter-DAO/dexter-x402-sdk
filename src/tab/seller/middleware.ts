@@ -47,7 +47,7 @@ import {
   type ChannelLease,
 } from './channel-ledger';
 import { atomicToHuman, humanToAtomic } from '../amounts';
-import { TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST } from '../tab';
+import { TAB_CHANNEL_HEADER, TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST } from '../tab';
 import {
   addressBytes,
   kitRefusalCode,
@@ -61,7 +61,7 @@ import {
   type TabTransactionSender,
   type VoucherKeyStatus,
 } from '../account-tabs';
-import { MalformedVoucherError, deserializeSignedVoucher, sameVoucher } from '../voucher-codec';
+import { MalformedVoucherError, deserializeSignedVoucher, isCanonicalAddress, sameVoucher } from '../voucher-codec';
 import { billTabNow, maybeBillTab, type BillingCadence, type BillingContext, type BillReason } from './billing';
 
 // ── Augmented Express request type ─────────────────────────────────────
@@ -508,6 +508,22 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
     res.on('close', onResponseTerminated);
     res.on('finish', onResponseTerminated);
     try {
+      const isClose = req.headers[TAB_CLOSE_HEADER] === TAB_CLOSE_REQUEST;
+
+      // A close request from a buyer that signed no voucher names its Tab in
+      // x-tab-channel instead.
+      if (isClose && !req.headers[TAB_VOUCHER_HEADER]) {
+        const named = req.headers[TAB_CHANNEL_HEADER];
+        if (!isCanonicalAddress(named)) {
+          throw new InvalidVoucherError('signature_invalid', `a close request needs ${TAB_VOUCHER_HEADER} or ${TAB_CHANNEL_HEADER}`);
+        }
+        const kit = await loadAccountTabs();
+        const state = await readSellersTab(kit, config, seller, named);
+        assertResponseOpen();
+        await handleCloseRequest(kit, state, null, named, res);
+        return;
+      }
+
       // 1. Decode the voucher and read its Tab.
       const voucher = decodeVoucherHeader(req.headers[TAB_VOUCHER_HEADER]);
       const channelId = voucher.payload.channelId;
@@ -516,7 +532,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       assertResponseOpen();
       sendClosesIfDone(kit, state);
 
-      if (req.headers[TAB_CLOSE_HEADER] === TAB_CLOSE_REQUEST) {
+      if (isClose) {
         await handleCloseRequest(kit, state, voucher, channelId, res);
         return;
       }
@@ -803,21 +819,32 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
     }
 
     /**
-     * The buyer asks the seller to close: send the final bill for the highest
-     * valid voucher past the Tab's billed frontier (the presented one, or the
-     * durable last voucher) and answer with its result. The program refuses
-     * a final bill that is not forward of the frontier or does not move the
-     * price, so with nothing unbilled no bill is sent: the answer says so and
-     * the Tab ends at its expiry. The route does not run.
+     * The buyer asks the seller to close. The route does not run.
+     *
+     * With a kit that exports `prepareEndTabBySeller` (ruling 8), the seller
+     * ends the Tab itself: the highest valid voucher past the billed frontier
+     * is billed first (not final), then the Tab ends; with nothing unbilled it
+     * is just the end. The answer is `{ closed: true, settleTx,
+     * settledAmountAtomic }` either way.
+     *
+     * Without it, the seller can only send a final bill, which the program
+     * refuses unless it is forward of the frontier and moves the price: with
+     * a forward voucher it final-bills, otherwise it answers
+     * `{ closed: false, reason: 'nothing_to_bill', endsAt, endSendableAt }`.
+     *
+     * A close request without a voucher (the buyer signed none) is honoured
+     * only for a Tab with nothing billed and no voucher held: it carries no
+     * buyer signature, so it may only end a Tab that was never used.
      */
     async function handleCloseRequest(
       kit: TabsKit,
       state: AccountTabState,
-      presented: SignedVoucher,
+      presented: SignedVoucher | null,
       channelId: string,
       response: Response,
     ): Promise<void> {
-      if (!state.isOpen || state.finalBilled) {
+      const sellerEnd = kit.prepareEndTabBySeller;
+      if (state.finalBilled || (!sellerEnd && !state.isOpen)) {
         response.status(409).json({ error: 'tab_already_closed', detail: `Tab ${channelId} is closed` });
         return;
       }
@@ -829,6 +856,17 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       heldLease = { channelId, lease, releaseStarted: false };
       const frontier = state.frontier.price;
       const durable = (await ledger.get(channelId)) ?? null;
+
+      if (!presented && (frontier > 0n || durable?.lastVoucher)) {
+        await releaseHeldLease();
+        response.status(409).json({
+          error: 'voucher_required',
+          detail: 'this Tab has been used; send the close request with your last voucher in x-tab-voucher',
+        });
+        return;
+      }
+
+      // The highest valid voucher past the billed frontier, if any.
       const pastFrontier = (v: SignedVoucher | null | undefined): v is SignedVoucher =>
         !!v && BigInt(v.payload.cumulativeAmount) > frontier;
       let billVoucher: SignedVoucher | null = pastFrontier(durable?.lastVoucher) ? durable!.lastVoucher : null;
@@ -848,6 +886,12 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
           // The presented voucher is not valid on its own; bill the durable one.
         }
       }
+
+      if (sellerEnd) {
+        await endBySeller(kit, sellerEnd, billVoucher, channelId, lease, response);
+        return;
+      }
+
       if (!billVoucher) {
         // Nothing unbilled: no final bill is possible, so none is sent.
         await releaseHeldLease();
@@ -887,6 +931,78 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
         .then((after) => sendClosesIfDone(kit, after))
         .catch((error) => {
           console.error(`[tab/seller] post-close read FAILED channel=${channelId.slice(0, 12)}…:`, error);
+        });
+    }
+
+    /**
+     * Ruling 8: end the Tab with `prepareEndTabBySeller`, billing `voucher`
+     * first when there is one, and send its transactions in order. A failed
+     * send is settled by preparing again: `'ended'` means the end landed.
+     */
+    async function endBySeller(
+      kit: TabsKit,
+      prepareEnd: NonNullable<TabsKit['prepareEndTabBySeller']>,
+      voucher: SignedVoucher | null,
+      channelId: string,
+      lease: ChannelLease,
+      response: Response,
+    ): Promise<void> {
+      const input = {
+        tab: channelId,
+        payer: config.feePayer,
+        by: { billingKey: config.billingKey },
+        ...(voucher ? { voucher } : {}),
+      };
+      const refuse = async (status: number, error: string, detail: string, code?: string) => {
+        await releaseHeldLease();
+        response.status(status).json({ error, ...(code ? { code } : {}), detail });
+      };
+      let prepared;
+      try {
+        prepared = await prepareEnd(config.rpc, input);
+      } catch (error) {
+        const code = kitRefusalCode(error);
+        if (code === undefined) throw error;
+        await refuse(502, 'seller_end_refused', `the kit refused the seller's end: ${code}`, code);
+        return;
+      }
+      let settleTx = '';
+      let settled = prepared.tab.frontier.price;
+      if (prepared.status === 'approval') {
+        await refuse(502, 'seller_end_refused', 'the seller\'s end needs a passkey approval; tabMiddleware ends with its billing key');
+        return;
+      }
+      if (prepared.status === 'prepared') {
+        try {
+          for (const instructions of prepared.transactions) {
+            settleTx = await send({ instructions, purpose: 'seller-end' });
+          }
+        } catch (error) {
+          // Not known to have landed: prepare again. 'ended' means it did.
+          let again;
+          try {
+            again = await prepareEnd(config.rpc, input);
+          } catch {
+            again = undefined;
+          }
+          if (again?.status !== 'ended') {
+            const code = kitRefusalCode(error);
+            await refuse(502, 'seller_end_failed', `the seller's end did not land: ${(error as Error)?.message ?? error}`, code);
+            return;
+          }
+          settleTx = '';
+        }
+        if (prepared.bill) settled = prepared.bill.price;
+      }
+      if (settled > prepared.tab.frontier.price) {
+        await ledger.update(channelId, lease, advanceLastBilled(settled.toString()));
+      }
+      await releaseHeldLease();
+      response.status(200).json({ closed: true, settleTx, settledAmountAtomic: settled.toString() });
+      void kit.readTab(config.rpc, channelId)
+        .then((after) => sendClosesIfDone(kit, after))
+        .catch((error) => {
+          console.error(`[tab/seller] post-end read FAILED channel=${channelId.slice(0, 12)}…:`, error);
         });
     }
   };

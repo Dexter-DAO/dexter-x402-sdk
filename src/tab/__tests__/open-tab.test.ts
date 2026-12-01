@@ -259,7 +259,7 @@ describe('close()', () => {
     expect(requests[0].method).toBe('POST');
     expect(requests[0].headers.get(TAB_CLOSE_HEADER)).toBe(TAB_CLOSE_REQUEST);
     expect(requests[0].headers.get('x-tab-voucher')).toBe(voucherToHeader(voucher));
-    expect(result).toEqual({ settledAmount: '0.007', settleTx: 'sig-final', endedBy: 'seller-final-bill' });
+    expect(result).toEqual({ settledAmount: '0.007', settleTx: 'sig-final', endedBy: 'seller-closed' });
     expect('sessionRevoked' in result).toBe(false);
     expect(tab.state.isOpen).toBe(false);
     // No on-chain step was taken by the buyer.
@@ -307,10 +307,43 @@ describe('close()', () => {
     expect(tab.state.isOpen).toBe(true);
   });
 
-  it('with nothing signed there is nothing to bill: deferred to expiry, not a buyer-side close', async () => {
+  it('with no seller URL known, close() defers to expiry and takes no buyer-side step', async () => {
     const tab = await openTab(options());
     await expect(tab.close()).rejects.toBeInstanceOf(TabCloseDeferredError);
     expect(fake.calls.some((c) => c.method === 'prepareEndTab')).toBe(false);
+  });
+
+  it('nothing signed, seller with the seller\'s end: close() names the Tab and succeeds', async () => {
+    const tab = await openTab(options({ closeUrl: 'https://seller.example/paid' }));
+    const requests: Headers[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      requests.push(new Headers(init?.headers));
+      return new Response(JSON.stringify({ closed: true, settleTx: 'sig-seller-end', settledAmountAtomic: '0' }), { status: 200 });
+    }));
+    const result = await tab.close();
+    expect(requests[0].get(TAB_CLOSE_HEADER)).toBe(TAB_CLOSE_REQUEST);
+    expect(requests[0].get('x-tab-channel')).toBe(tab.channelId);
+    expect(requests[0].get('x-tab-voucher')).toBeNull();
+    expect(result).toEqual({ settledAmount: '0', settleTx: 'sig-seller-end', endedBy: 'seller-closed' });
+    expect(tab.state.isOpen).toBe(false);
+  });
+
+  it('nothing signed, seller on today\'s kit: nothing_to_bill defers to expiry and says why', async () => {
+    const tab = await openTab(options({ closeUrl: 'https://seller.example/paid' }));
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ closed: false, reason: 'nothing_to_bill' }), { status: 200 })));
+    const error = await tab.close().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TabCloseDeferredError);
+    expect((error as Error).message).toMatch(/signed no voucher, and the seller cannot end it yet/);
+    expect((error as Error).message).toMatch(/Its cap stays held until the Tab expires at/);
+    expect(tab.state.isOpen).toBe(true);
+  });
+
+  it('a seller reporting the Tab already ended (no transaction) still closes the handle', async () => {
+    const tab = await openTab(options({ closeUrl: 'https://seller.example/paid' }));
+    await tab.signNextVoucher('2000');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ closed: true, settleTx: '', settledAmountAtomic: '2000' }), { status: 200 })));
+    const result = await tab.close();
+    expect(result).toEqual({ settledAmount: '0.002', settleTx: '', endedBy: 'seller-closed' });
   });
 
   it('after expiry, ends the Tab on chain itself (prepareEndTab) and reports what was billed', async () => {

@@ -47,30 +47,36 @@ The signature is the voucher key's Ed25519 signature over the program's tally di
 
 ## The close request
 
-The buyer asks the seller to close the Tab with a request to any URL behind the seller's middleware, carrying the buyer's last voucher and one more header:
+The buyer asks the seller to close the Tab with a request to any URL behind the seller's middleware. It carries the buyer's last voucher, or, when the buyer signed none, the Tab's address:
 
 ```
 POST <a URL behind the seller's tab middleware>
-x-tab-voucher: <the last voucher>
+x-tab-voucher: <the last voucher>          (or  x-tab-channel: <the Tab's address>)
 x-tab-close: final-bill
 ```
 
-The seller does not run the route. When it holds a voucher past what the Tab has already billed, it sends its final bill, which ends the Tab, and answers:
+The seller does not run the route, and no seller setting turns the close request off. What it can do depends on its kit.
+
+**With the seller's end** (a kit that exports `prepareEndTabBySeller`, CREDIT SEAT 2 ruling 8). The seller ends the Tab itself. A voucher past what the Tab has already billed is billed first (not as a final bill), then the Tab ends; with nothing unbilled it is just the end. Either way the seller answers:
 
 ```json
-{ "closed": true, "settleTx": "<the final bill's signature>", "settledAmountAtomic": "<what the Tab's bills captured>" }
+{ "closed": true, "settleTx": "<the last transaction's signature>", "settledAmountAtomic": "<what the Tab's bills captured>" }
 ```
 
-The program refuses a final bill that is not forward of the Tab's billed frontier or does not move its price. So when everything is already billed, the seller sends no bill and answers:
+`settleTx` is empty when the Tab had already ended and there was nothing to send. A request without a voucher carries no buyer signature, so the seller honours it only for a Tab with nothing billed and no voucher held; otherwise it answers `409` with `{ "error": "voucher_required" }`. A refusal from the kit answers `502` with `{ "error": "seller_end_refused", "code": "TAB_NOT_RUNNING_TAB" | "TAB_NOT_THIS_SELLER" | "TAB_BILLING_KEY_REQUIRED" }`, and an end that did not land answers `502` with `{ "error": "seller_end_failed" }`.
+
+**Without it** (today's kit). The seller can only send a final bill, and the program refuses a final bill that is not forward of the Tab's billed frontier or does not move its price. With a voucher past the frontier, it sends the final bill, which ends the Tab, and answers `{ "closed": true, "settleTx", "settledAmountAtomic" }` as above. With nothing unbilled (or nothing signed), it sends no bill and answers:
 
 ```json
 { "closed": false, "reason": "nothing_to_bill", "endsAt": "<the Tab's expiry, ISO 8601>", "endSendableAt": "<ISO 8601>" }
 ```
 
-The Tab then ends at its expiry: from `endSendableAt`, anyone may end it on chain (`end_running_tab`). A later kit version lets the seller end the Tab right away in that case.
+The Tab then ends at its expiry: from `endSendableAt`, anyone may end it on chain (`end_running_tab`). A failed final bill answers `502` with `{ "error": "final_bill_failed" }`.
 
-No seller setting turns the close request off. A Tab already ended answers `409` with `{ "error": "tab_already_closed" }`, and a stream still live on the Tab answers `409` with `{ "error": "channel_busy" }` (retry the close). A failed final bill answers `502` with `{ "error": "final_bill_failed" }`. Until the seller answers with a final bill, the buyer's cap stays held until the Tab expires, after which anyone may end the Tab on chain.
-
-Bills the seller sends during the Tab's life (before delivery when the unbilled amount would reach the Tab's tail or the seller's own trigger, as work is delivered, and at each response's end) never end the Tab. A Tab's tail is the most it lets go unbilled; today's programs admit only a tail of 0, so today the seller bills every voucher before serving it. Only the final bill does: on the buyer's close request, or when the seller itself decides to end the Tab.
+With either kit, a Tab already ended by a final bill answers `409` with `{ "error": "tab_already_closed" }`, and a stream still live on the Tab answers `409` with `{ "error": "channel_busy" }` (retry the close). Until the seller answers with a close, the buyer's cap stays held until the Tab expires, after which anyone may end the Tab on chain.
 
 When the on-chain buyer close (lane 6's `request_tab_close`) lands before mainnet, `close()` also sends it, so a seller that ignores the header can't hold the Tab open.
+
+## Bills during the Tab's life
+
+Bills the seller sends during the Tab's life never end the Tab: before delivery when the unbilled amount would reach the Tab's tail or the seller's own trigger, as work is delivered, and at each response's end. Only the close does, on the buyer's request or when the seller itself decides to end the Tab. A Tab's tail is the most it lets go unbilled; today's programs admit only a tail of 0, so today the seller bills every voucher before serving it.
