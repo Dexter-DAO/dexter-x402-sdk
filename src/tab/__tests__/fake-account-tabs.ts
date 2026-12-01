@@ -66,15 +66,16 @@ function digest(voucher: KitSignedVoucher): Uint8Array {
 export interface FakeKitOptions {
   /** Answer prepareOpenTab with needs-setup. */
   needsSetup?: boolean;
-  /** A final bill also collects (prepareCloseTab then returns steps). */
-  collectOnFinalBill?: boolean;
+  /** A final bill also settles the Tab (collected, nothing owed), so prepareCloseTab returns the closes. */
+  settleOnFinalBill?: boolean;
   /** prepareCloseTab throws. */
   failCloses?: boolean;
 }
 
 export function createFakeKit(options: FakeKitOptions = {}) {
   const tabs = new Map<string, AccountTabState>();
-  const collected = new Set<string>();
+  /** Coded refusals the next sends throw (the kit sender's codes); `landed` applies the instructions first. */
+  const sendRefusals: { code: string; landed: boolean }[] = [];
   const offers = new Map<string, TabOfferRecord>();
   const calls: { method: string; input?: unknown }[] = [];
   const sent: { purpose: string; kinds: string[] }[] = [];
@@ -108,6 +109,8 @@ export function createFakeKit(options: FakeKitOptions = {}) {
       maximumCap: 1_000_000_000n,
       minimumLifeSeconds: 60,
       maximumLifeSeconds: 86_400,
+      graceSeconds: 0,
+      tail: 0n,
     });
     return address;
   }
@@ -161,6 +164,7 @@ export function createFakeKit(options: FakeKitOptions = {}) {
       graceSeconds: 0,
       tail: input.tail ?? 0n,
       readAt: nowSec(),
+      settled: false,
     };
   }
 
@@ -211,7 +215,7 @@ export function createFakeKit(options: FakeKitOptions = {}) {
       state.finalBilled = true;
       state.isOpen = false;
       state.endSendableAt = 0n;
-      if (options.collectOnFinalBill) collected.add(tab);
+      if (options.settleOnFinalBill) state.settled = true;
     }
   }
 
@@ -300,7 +304,7 @@ export function createFakeKit(options: FakeKitOptions = {}) {
       if (options.needsSetup) {
         return {
           status: 'needs-setup',
-          steps: [{ step: 'open-own-line', statement: 'Open your own spending line in the Dexter app', instructions: [] }],
+          steps: [{ step: 'own-line', statement: 'Open your own spending line in the Dexter app', instructions: [] }],
         };
       }
       const offer = offers.get(input.offer)!;
@@ -340,7 +344,7 @@ export function createFakeKit(options: FakeKitOptions = {}) {
       return {
         instructions: [instruction],
         step: { segment: 0, price: input.voucher.payload.cumulativeAmount, increase: 0n },
-        tab: input.tab,
+        tab: clone(tabs.get(input.tab)!),
       };
     },
 
@@ -361,21 +365,29 @@ export function createFakeKit(options: FakeKitOptions = {}) {
       calls.push({ method: 'prepareCloseTab', input });
       if (options.failCloses) throw new Error('close preparation failed (simulated)');
       const state = tabs.get(input.tab);
-      if (!state || state.isOpen || !collected.has(input.tab)) return [];
+      if (!state || !state.settled) return { instructions: [] };
       const linkClose: FakeInstruction = { kind: 'close', apply: () => undefined };
       const tabClose: FakeInstruction = { kind: 'close', apply: () => { tabs.delete(input.tab); } };
-      return [{ instructions: [linkClose] }, { instructions: [tabClose] }];
+      return { instructions: [linkClose, tabClose] };
     },
 
     createTabSender(input) {
       senders.push({ feePayer: input.feePayer });
-      return (transaction) => send(transaction);
+      // The kit's TabSender reads only instructions and purpose.
+      return ({ instructions, purpose }) => send({ rpc: input.rpc, instructions, feePayer: input.feePayer, purpose: purpose as never });
     },
   };
 
   let signatureCounter = 0;
-  const send: TabTransactionSender = async ({ instructions, purpose }) => {
+  const feePayers: { purpose: string; feePayer: TabSigner }[] = [];
+  const send: TabTransactionSender = async ({ instructions, purpose, feePayer }) => {
+    feePayers.push({ purpose, feePayer });
     const kinds = (instructions as FakeInstruction[]).map((i) => i.kind);
+    const refusalNow = sendRefusals.shift();
+    if (refusalNow) {
+      if (refusalNow.landed) for (const instruction of instructions as FakeInstruction[]) instruction.apply();
+      throw Object.assign(new Error(refusalNow.code), { code: refusalNow.code, signature: `sig-refused-${refusalNow.code}` });
+    }
     for (const instruction of instructions as FakeInstruction[]) instruction.apply();
     sent.push({ purpose, kinds });
     signatureCounter += 1;
@@ -387,7 +399,8 @@ export function createFakeKit(options: FakeKitOptions = {}) {
     send,
     tabs,
     offers,
-    collected,
+    sendRefusals,
+    feePayers,
     calls,
     sent,
     senders,

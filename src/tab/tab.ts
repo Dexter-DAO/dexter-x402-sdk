@@ -297,6 +297,11 @@ class TabImpl implements Tab {
    *    bills captured.
    * 2. A voucher was signed: POST it to the seller with `x-tab-close`. The
    *    seller's middleware sends its final bill and answers with the result.
+   *    A final bill must be forward of what the Tab already billed, so when
+   *    the seller has billed everything it answers `nothing_to_bill` and
+   *    sends no bill; the Tab then ends at its expiry (anyone may end it on
+   *    chain from `endSendableAt`). A later kit version lets the seller end
+   *    the Tab right away in that case.
    *
    * When the seller does not send its final bill (or nothing was signed, so
    * there is nothing to bill), close() throws {@link TabCloseDeferredError}
@@ -387,6 +392,8 @@ async function requestFinalBill(
   }
   let body: {
     closed?: unknown;
+    reason?: unknown;
+    endsAt?: unknown;
     settleTx?: unknown;
     settledAmountAtomic?: unknown;
     grossAmount?: unknown;
@@ -397,6 +404,12 @@ async function requestFinalBill(
     body = JSON.parse(text);
   } catch {
     throw new TabCloseDeferredError(expiresAtUnix, 'seller answer is not JSON');
+  }
+  if (body?.closed === false && body.reason === 'nothing_to_bill') {
+    throw new TabCloseDeferredError(
+      expiresAtUnix,
+      'the seller had nothing unbilled, so it sent no final bill; everything this Tab signed is already billed',
+    );
   }
   if (
     body?.closed !== true

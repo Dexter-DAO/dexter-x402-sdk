@@ -26,11 +26,14 @@ Not for publish: waits on `@dexterai/account/tabs` and its public availability.
   expiry. The wire is specified in `docs/tab-scheme.md`.
 - Seller: `tabMiddleware` and `tabOrExactMiddleware` take `rpc`, `offer`, `billingKey` and `feePayer` (`send`
   optional). `lockCadence` drives on-chain bills: at the threshold as work is delivered and at each response's
-  end, never ending the Tab. A buyer's `x-tab-close` is always answered with the Tab-ending final bill;
+  end, never ending the Tab. A buyer's `x-tab-close` is always answered (the final bill, or `nothing_to_bill`);
   `onClose` means "when the Tab is closed" and governs only a seller-initiated final bill (no such call yet).
-  `billBeforeDeliveryAtomic` (new, default 0.10 USDC) bills a large voucher before the route runs and refuses
-  the request with `402 voucher_unbillable` if that bill fails; the Tab's tail caps both triggers. After the
-  final bill, once collected, the middleware sends the closes with the seller's fee payer.
+  The middleware never lets the unbilled amount pass the Tab's tail (`TabState.tail`; 0 means every voucher is
+  billed before delivery, which is every paid request on today's programs). `billBeforeDeliveryAtomic` (new,
+  default 0.10 USDC) is an extra before-delivery trigger; a failed before-delivery bill refuses the request with
+  `402 voucher_unbillable`. A close request with nothing unbilled gets no bill and the answer
+  `{ closed: false, reason: 'nothing_to_bill', endsAt }`. Once an ended Tab is `settled`, the middleware sends
+  its closes (no payer; the seller's fee payer pays only the fee).
   `SellerTab.voucherKey` (an address), `voucherKeyStatus` and `billableUntil` are new; `sessionPublicKey` is a
   deprecated alias returning the voucher key's bytes. A stopped voucher key, one past `billableUntil`, or a
   stopping key above `billableUpToAmount` is refused. `tabChallengeMiddleware` takes `offer` and calls no

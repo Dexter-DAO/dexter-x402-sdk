@@ -20,12 +20,14 @@
  *     once when the Tab's voucher key is stopping. No facilitator is
  *     involved.
  *   - A request carrying `x-tab-close: final-bill` is the buyer asking the
- *     seller to close: the middleware always sends the final bill and answers
- *     with its result instead of running the route, whatever
- *     `lockCadence.onClose` says.
- *   - Once a Tab it serves has ended and been collected, it sends the closes
- *     (`prepareCloseTab`) with the seller's fee payer, getting back the
- *     deposits the seller put up. A keeper is only the backstop.
+ *     seller to close: the middleware answers it instead of running the route,
+ *     whatever `lockCadence.onClose` says: with the final bill when a voucher
+ *     past the billed frontier is held, otherwise `nothing_to_bill` (the
+ *     program refuses a final bill that does not move forward).
+ *   - Once a Tab it serves is settled (ended, collected, nothing owed, no
+ *     hold), it sends the closes (`prepareCloseTab`), the seller's fee payer
+ *     paying only the transaction fee; every deposit returns to its recorded
+ *     payer. A keeper is only the backstop.
  */
 
 import type { Request, Response, NextFunction, RequestHandler } from 'express';
@@ -436,27 +438,24 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
   };
 
   /**
-   * Once a Tab has ended by its final bill, send its closes with the seller's
-   * fee payer: the deposits the seller put up come back. `prepareCloseTab`
-   * returns no step until the Tab's bills are collected, so a Tab seen before
-   * then is tried again the next time it is seen. Detached and best-effort: a
-   * failure here never fails the request it rides behind, and a keeper is the
-   * backstop.
+   * Once a Tab is `settled` (ended, collected, nothing owed, no hold in
+   * force), send its closes. They create nothing: every deposit returns to
+   * the payer recorded for it, and the seller's fee payer pays only the
+   * transaction fee. Detached and best-effort: a failure here never fails the
+   * request it rides behind, and a keeper is the backstop.
    */
   const closesSent = new Set<string>();
   const sendClosesIfDone = (kit: TabsKit, state: AccountTabState | undefined): void => {
-    if (!state || !state.finalBilled || closesSent.has(state.channelId)) return;
+    if (!state || !state.settled || closesSent.has(state.channelId)) return;
     closesSent.add(state.channelId);
     void (async () => {
-      const steps = await kit.prepareCloseTab(config.rpc, { tab: state.channelId, payer: config.feePayer });
-      if (steps.length === 0) {
-        closesSent.delete(state.channelId); // not collected yet
+      const closes = await kit.prepareCloseTab(config.rpc, { tab: state.channelId });
+      if (closes.instructions.length === 0) {
+        closesSent.delete(state.channelId);
         return;
       }
-      for (const step of steps) {
-        await send({ rpc: config.rpc, instructions: step.instructions, feePayer: config.feePayer, purpose: 'close-tab' });
-      }
-      console.info(`[tab/seller] closes sent channel=${state.channelId.slice(0, 12)}… steps=${steps.length}`);
+      await send({ rpc: config.rpc, instructions: closes.instructions, feePayer: config.feePayer, purpose: 'close-tab' });
+      console.info(`[tab/seller] closes sent channel=${state.channelId.slice(0, 12)}…`);
     })().catch((error) => {
       closesSent.delete(state.channelId);
       console.error(
@@ -634,11 +633,13 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       };
 
       // The Tab's effective tail (the smaller of the offer's tail and the
-      // buyer's ceiling) bounds what may go unbilled: thresholdAtomic and
-      // billBeforeDeliveryAtomic are the seller's own earlier triggers, never
-      // later ones. A tail of 0 is read as unset (today's grants admit only 0).
-      const tail = state.tail > 0n ? state.tail : null;
-      const atMostTail = (value: bigint): bigint => (tail !== null && tail < value ? tail : value);
+      // buyer's ceiling) bounds what may go unbilled: the middleware bills
+      // when the unbilled amount reaches it, and thresholdAtomic and
+      // billBeforeDeliveryAtomic are only earlier triggers. A tail of 0 is a
+      // zero tail: every voucher is billed before delivery. Today's commits
+      // admit only tail 0, so today every paid request bills on chain.
+      const tail = state.tail;
+      const atMostTail = (value: bigint): bigint => (tail < value ? tail : value);
       const requestCadence: BillingCadence = {
         ...cadence,
         thresholdAtomic: atMostTail(BigInt(cadence.thresholdAtomic)).toString(),
@@ -697,14 +698,16 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
       }
       const deliveredBaselineAtomic = seedAtomic !== null ? frontier : priorDelivered;
 
-      // 5b. Bill before delivering anything large. Until lane 6's stopping
-      //     work lands, an owner revoking the buyer agent's permission makes
-      //     every later bill fail at once, so a large unbilled span is billed
-      //     on chain before the route can deliver against it. Nothing is
-      //     persisted until the bill lands; a failed bill refuses the request.
+      // 5b. Bill before delivery when the unbilled amount would reach the
+      //     Tab's tail (every voucher, with a zero tail) or
+      //     billBeforeDeliveryAtomic. Until lane 6's stopping work lands, an
+      //     owner revoking the buyer agent's permission makes every later bill
+      //     fail at once. Nothing is persisted until the bill lands; a failed
+      //     bill refuses the request.
       const priorBilled = BigInt(prior?.lastCrystallizedCumulativeAtomic ?? '0');
       let billedThrough = frontier > priorBilled ? frontier : priorBilled;
-      if (cumulative - billedThrough >= upfrontAt) {
+      const unbilled = cumulative - billedThrough;
+      if (unbilled > 0n && unbilled >= upfrontAt) {
         const upfront = await billTabNow(
           { lastVoucher: voucher, deliveredCumulativeAtomic: deliveredBaselineAtomic.toString(), lastCrystallizedCumulativeAtomic: billedThrough.toString() },
           channelId,
@@ -811,8 +814,11 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
 
     /**
      * The buyer asks the seller to close: send the final bill for the highest
-     * valid voucher (the presented one, or the durable last voucher) and
-     * answer with its result. The route does not run.
+     * valid voucher past the Tab's billed frontier (the presented one, or the
+     * durable last voucher) and answer with its result. The program refuses
+     * a final bill that is not forward of the frontier or does not move the
+     * price, so with nothing unbilled no bill is sent: the answer says so and
+     * the Tab ends at its expiry. The route does not run.
      */
     async function handleCloseRequest(
       kit: TabsKit,
@@ -831,11 +837,17 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
         return;
       }
       heldLease = { channelId, lease, releaseStarted: false };
+      const frontier = state.frontier.price;
       const durable = (await ledger.get(channelId)) ?? null;
-      let billVoucher: SignedVoucher | null = durable?.lastVoucher ?? null;
-      if (!billVoucher || !sameVoucher(billVoucher, presented)) {
+      const pastFrontier = (v: SignedVoucher | null | undefined): v is SignedVoucher =>
+        !!v && BigInt(v.payload.cumulativeAmount) > frontier;
+      let billVoucher: SignedVoucher | null = pastFrontier(durable?.lastVoucher) ? durable!.lastVoucher : null;
+      if (
+        pastFrontier(presented)
+        && (!durable?.lastVoucher || !sameVoucher(durable.lastVoucher, presented))
+      ) {
         try {
-          await verifyVoucher(kit, state, presented, billVoucher, maxPerVoucherAtomic);
+          await verifyVoucher(kit, state, presented, durable?.lastVoucher ?? null, maxPerVoucherAtomic);
           billVoucher = presented;
           await ledger.update(channelId, lease, (cur) => ({
             ...(cur ?? { deliveredCumulativeAtomic: '0' }),
@@ -846,9 +858,26 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
           // The presented voucher is not valid on its own; bill the durable one.
         }
       }
+      if (!billVoucher) {
+        // Nothing unbilled: no final bill is possible, so none is sent.
+        await releaseHeldLease();
+        const iso = (unix: bigint) => new Date(Number(unix) * 1000).toISOString();
+        response.status(200).json({
+          closed: false,
+          reason: 'nothing_to_bill',
+          endsAt: iso(state.expiresAt),
+          ...(state.endSendableAt !== 0n ? { endSendableAt: iso(state.endSendableAt) } : {}),
+          detail:
+            'Everything on this Tab is already billed, so there is no final bill to send. The Tab ends at its ' +
+            'expiry; from endSendableAt anyone may end it on chain (end_running_tab).',
+        });
+        return;
+      }
+      const durableBilled = BigInt(durable?.lastCrystallizedCumulativeAtomic ?? '0');
       const entry: ChannelLedgerEntry = {
         ...(durable ?? { deliveredCumulativeAtomic: '0' }),
         lastVoucher: billVoucher,
+        lastCrystallizedCumulativeAtomic: (durableBilled > frontier ? durableBilled : frontier).toString(),
       };
       const result = await billTabNow(entry, channelId, billing, 'final');
       if (!result.billed || result.billedCumulativeAtomic === undefined) {
@@ -863,7 +892,7 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
         settleTx: result.signature ?? '',
         settledAmountAtomic: result.billedCumulativeAtomic,
       });
-      // The Tab has ended. Once it is collected, return the deposits.
+      // The Tab has ended. Once it is settled, return the deposits.
       void kit.readTab(config.rpc, channelId)
         .then((after) => sendClosesIfDone(kit, after))
         .catch((error) => {

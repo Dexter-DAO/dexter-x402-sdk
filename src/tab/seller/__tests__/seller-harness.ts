@@ -18,6 +18,9 @@ import {
   type FakeSigner,
 } from '../../__tests__/fake-account-tabs';
 
+/** A tail wide enough that it never triggers a bill in tests about other triggers. */
+export const WIDE_TAIL = 1_000_000_000n;
+
 export interface SellerWorld {
   fake: FakeKit;
   seller: string;
@@ -47,7 +50,9 @@ export function sellerWorld(
     offer,
     voucherKey: buyer.address,
     ...(options.cap !== undefined ? { cap: options.cap } : {}),
-    ...(options.tail !== undefined ? { tail: options.tail } : {}),
+    // A wide tail by default, as with the buyer-close programs; today's
+    // programs admit only tail 0, which the tail tests set explicitly.
+    tail: options.tail ?? WIDE_TAIL,
     ...(options.frontier ? { frontier: options.frontier } : {}),
   });
   const sign = async (cumulative: bigint | number, sequence: number, onTab = tab) =>

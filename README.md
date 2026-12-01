@@ -94,13 +94,15 @@ Selling on Tabs takes one setup on the Dexter Account: the seller's owner approv
 
 The seller middleware then checks each voucher against its Tab on chain before admitting paid work, and bills accepted vouchers with the billing key:
 
-- before the route runs, when a voucher would leave `billBeforeDeliveryAtomic` (default 0.10 USDC) or more unbilled; if that bill fails, the request is refused and nothing is delivered;
+- before the route runs, when a voucher would bring the unbilled amount to the Tab's tail (`TabState.tail`) or to `billBeforeDeliveryAtomic` (default 0.10 USDC), whichever is smaller; if that bill fails, the request is refused and nothing is delivered;
 - as work is delivered and again when each response ends, when the unbilled amount reaches `lockCadence.thresholdAtomic`; these bills never end the Tab;
-- with the final bill, which ends the Tab, when the buyer asks to close. The buyer's close request is always answered this way. `lockCadence.onClose` means "when the Tab is closed": it governs only a final bill the seller's own code starts, and x402 has no seller-initiated end call yet.
+- with the final bill, which ends the Tab, when the buyer asks to close and something is unbilled. `lockCadence.onClose` means "when the Tab is closed": it governs only a final bill the seller's own code starts, and x402 has no seller-initiated end call yet.
 
-The Tab's own tail, when it has one, caps both triggers. A voucher from a stopped key, or past the last moment it can be billed, is refused. After the final bill, once the Tab's bills are collected, the middleware sends the closes with the seller's fee payer, so the deposits the seller put up come back; a keeper is only the backstop.
+Today every paid request bills on chain before it is served. A Tab's tail is the most it lets go unbilled; today's programs admit only a tail of 0, so the middleware bills each voucher before delivering against it. That stays true until wider tails land with the buyer-close programs. A voucher from a stopped key, or past the last moment it can be billed, is refused.
 
-Unbilled work is at risk today. Until the kit's stopping work lands, an owner who revokes the buyer agent's permission makes every later bill on that Tab fail at once, with no grace period. Whatever you delivered against vouchers you had not billed yet is lost. Keep `billBeforeDeliveryAtomic` as low as your traffic allows.
+A buyer's close request is answered with the final bill when something is unbilled. A final bill must be forward of what the Tab already billed, so with nothing unbilled the seller sends no bill and answers `nothing_to_bill`; the Tab then ends at its expiry. Once an ended Tab is settled (collected, nothing owed), the middleware sends its closes; every deposit returns to whoever paid it, and the seller's fee payer pays only the transaction fee. A keeper is only the backstop.
+
+Unbilled work is at risk today. Until the kit's stopping work lands, an owner who revokes the buyer agent's permission makes every later bill on that Tab fail at once, with no grace period. Whatever you delivered against vouchers you had not billed yet is lost.
 
 `tabOrExactMiddleware` advertises both a tab and a one-shot price in a single `402`, so callers can use either payment route.
 

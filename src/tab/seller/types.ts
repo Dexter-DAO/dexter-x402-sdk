@@ -128,8 +128,10 @@ export interface TabMiddlewareOptions {
    *   or response end retries. A bill whose reply was lost is settled by
    *   reading the chain (`readTabBill`), never sent twice blind.
    * - `onClose`: means "when the Tab is closed". A buyer's close request
-   *   (`x-tab-close`) is always answered with the Tab-ending final bill,
-   *   whatever this says, so the buyer's cap is never left held. `onClose:
+   *   (`x-tab-close`) is always answered whatever this says: with the
+   *   Tab-ending final bill when something is unbilled, or `nothing_to_bill`
+   *   when everything is already billed (no final bill is possible then).
+   *   `onClose:
    *   true` additionally sends the final bill when the seller's own code ends
    *   the Tab; `onClose: false` turns only that seller-initiated final bill
    *   off. x402 has no seller-initiated end call yet (no `SellerTab` end or
@@ -139,17 +141,20 @@ export interface TabMiddlewareOptions {
    */
   lockCadence?: { thresholdAtomic?: string; onClose?: boolean };
   /**
-   * Bill before delivering anything large. When a voucher would leave at
-   * least this much (atomic, cumulative minus what is already billed)
-   * unbilled, the middleware bills it on chain and waits for the bill to land
-   * before the route runs; if the bill fails, the request is refused with
+   * An extra trigger for billing before delivery. The Tab's own tail
+   * (`TabState.tail`) is the main one: the middleware never lets the
+   * unbilled amount pass it, and bills on chain before the route runs once a
+   * voucher would bring the unbilled amount to it. A tail of 0 means every
+   * voucher is billed before delivery, and today's programs admit only tail
+   * 0, so today every paid request bills on chain; that changes when wider
+   * tails land with the buyer-close programs. This option adds a trigger at
+   * its own amount (default `humanToAtomic('0.10')`), whichever comes first.
+   * If a before-delivery bill fails, the request is refused with
    * `402 voucher_unbillable` and nothing is delivered.
    *
-   * Today unbilled work is at risk: until lane 6's stopping work lands, an
-   * owner who revokes the buyer agent's permission makes every later bill
-   * fail at once, with no grace. Default: `humanToAtomic('0.10')`. Lower it
-   * to bound that risk further, at the cost of one on-chain bill per request
-   * above it.
+   * Unbilled work is at risk until lane 6's stopping work lands: an owner who
+   * revokes the buyer agent's permission makes every later bill fail at
+   * once, with no grace.
    */
   billBeforeDeliveryAtomic?: AtomicAmount;
 }

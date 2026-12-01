@@ -29,6 +29,7 @@
 
 import type { ChannelLedgerEntry } from './channel-ledger';
 import {
+  kitRefusalCode,
   loadAccountTabs,
   type SignedVoucher,
   type TabSigner,
@@ -98,7 +99,9 @@ export async function billTabNow(
   }
   const finalBill = reason === 'final';
   const lastBilled = BigInt(entry.lastCrystallizedCumulativeAtomic ?? '0');
-  if (!finalBill && BigInt(voucher.payload.cumulativeAmount) <= lastBilled) {
+  // Every bill, final or not, must be forward of what was billed and move the
+  // price (the program refuses TallyNotForward / TallyPriceUnmoved).
+  if (BigInt(voucher.payload.cumulativeAmount) <= lastBilled) {
     return { billed: false };
   }
 
@@ -129,7 +132,10 @@ export async function billTabNow(
     });
     return finish({ billed: true, signature, billedCumulativeAtomic: voucher.payload.cumulativeAmount });
   } catch (error) {
-    const message = String((error as Error)?.message ?? error);
+    // Any refusal, the kit sender's TAB_SEND_REFUSED / TAB_SEND_FAILED /
+    // TAB_SEND_EXPIRED included, means "not known to have landed".
+    const code = kitRefusalCode(error);
+    const message = String((error as Error)?.message ?? error) + (code && code !== (error as Error)?.message ? ` (${code})` : '');
     // The send may have landed even though its reply was lost. Read the
     // frontier before calling the voucher unbilled.
     try {

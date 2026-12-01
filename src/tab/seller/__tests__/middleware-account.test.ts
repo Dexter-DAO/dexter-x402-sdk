@@ -210,14 +210,43 @@ describe('tabMiddleware on an Account Tab', () => {
     expect(await ledger.get(world.tab)).toBeNull();
   });
 
-  it('the Tab\'s tail caps the before-delivery trigger: unbilled never passes it', async () => {
+  it('tail 0 (today\'s programs): every voucher is billed on chain before delivery', async () => {
+    const world = sellerWorld({ tail: 0n });
+    const ledger = new InMemoryChannelLedger();
+    const middleware = world.middleware({ ledger, billBeforeDeliveryAtomic: '900000' });
+    for (const [cumulative, sequence] of [[1_000, 1], [2_000, 2], [3_000, 3]] as const) {
+      const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(cumulative, sequence) });
+      const next = vi.fn(() => {
+        expect(world.fake.tabs.get(world.tab)!.frontier.price).toBe(BigInt(cumulative)); // billed before the route
+      });
+      await middleware(req, res, next);
+      expect(next).toHaveBeenCalledTimes(1);
+      res.emit('finish');
+      await settle();
+    }
+    expect(world.fake.sent).toEqual([
+      { purpose: 'bill-tab', kinds: ['bill'] },
+      { purpose: 'bill-tab', kinds: ['bill'] },
+      { purpose: 'bill-tab', kinds: ['bill'] },
+    ]);
+    expect((await ledger.get(world.tab))?.lastCrystallizedCumulativeAtomic).toBe('3000');
+  });
+
+  it('a nonzero tail: delivers below it, bills before delivery once the unbilled amount reaches it', async () => {
     const world = sellerWorld({ tail: 10_000n });
-    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(15_000, 1) });
-    const next = vi.fn();
-    // The seller's own trigger is far above the tail; the tail wins.
-    await world.middleware({ billBeforeDeliveryAtomic: '900000' })(req, res, next);
+    const middleware = world.middleware({ billBeforeDeliveryAtomic: '900000' });
+    const first = fakeReqRes({ 'x-tab-voucher': await world.header(6_000, 1) });
+    await middleware(first.req, first.res, vi.fn());
+    first.res.emit('finish');
+    await settle();
+    expect(world.fake.sent).toHaveLength(0); // 6,000 unbilled is below the 10,000 tail
+    const second = fakeReqRes({ 'x-tab-voucher': await world.header(12_000, 2) });
+    const next = vi.fn(() => {
+      expect(world.fake.tabs.get(world.tab)!.frontier.price).toBe(12_000n);
+    });
+    await middleware(second.req, second.res, next);
     expect(next).toHaveBeenCalledTimes(1);
-    expect(world.fake.sent).toEqual([{ purpose: 'bill-tab', kinds: ['bill'] }]);
+    expect(world.fake.sent).toEqual([{ purpose: 'bill-tab', kinds: ['bill'] }]); // 12,000 unbilled reached the tail
   });
 
   it('a voucher below the trigger is delivered first and billed later by the cadence', async () => {
@@ -237,6 +266,31 @@ describe('tabMiddleware on an Account Tab', () => {
     expect(world.fake.senders).toHaveLength(1);
     expect(world.fake.senders[0].feePayer).toBe(world.feePayer);
     expect(world.fake.sent).toEqual([{ purpose: 'bill-tab', kinds: ['bill'] }]);
+  });
+
+  it.each([
+    ['TAB_SEND_REFUSED', false],
+    ['TAB_SEND_FAILED', false],
+    ['TAB_SEND_EXPIRED', false],
+    ['TAB_SEND_EXPIRED', true],
+  ] as const)('after a %s refusal (landed: %s) the bill reads the chain before treating itself as unsent', async (code, landed) => {
+    const world = sellerWorld();
+    const ledger = new InMemoryChannelLedger();
+    world.fake.sendRefusals.push({ code, landed });
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(60_000, 1) });
+    const next = vi.fn();
+    await world.middleware({ ledger, billBeforeDeliveryAtomic: '50000' })(req, res, next);
+    expect(world.fake.calls.filter((c) => c.method === 'readTabBill')).toHaveLength(1);
+    if (landed) {
+      // The chain shows it billed: delivered, never re-sent.
+      expect(next).toHaveBeenCalledTimes(1);
+      expect((await ledger.get(world.tab))?.lastCrystallizedCumulativeAtomic).toBe('60000');
+    } else {
+      expect(next).not.toHaveBeenCalled();
+      expect(res.body.reason).toBe('voucher_unbillable');
+      expect(res.body.detail).toContain(code);
+    }
+    expect(world.fake.calls.filter((c) => c.method === 'prepareBillTab')).toHaveLength(1);
   });
 
   it('a lost bill reply is settled by reading the chain, never sent twice blind', async () => {
@@ -300,21 +354,22 @@ describe('tabMiddleware on an Account Tab', () => {
     expect(state.frontier.price).toBe(25_000n);
   });
 
-  it('after the final bill, once the Tab is collected, sends the closes with the seller\'s fee payer', async () => {
-    const world = sellerWorld({ kit: { collectOnFinalBill: true } });
+  it('once the final-billed Tab is settled, sends the closes; the seller\'s fee payer pays only the fee', async () => {
+    const world = sellerWorld({ kit: { settleOnFinalBill: true } });
     const middleware = world.middleware();
     const close = fakeReqRes({ 'x-tab-voucher': await world.header(25_000, 1), [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
     await middleware(close.req, close.res, vi.fn());
     expect(close.res.statusCode).toBe(200);
     await settle();
-    expect(world.fake.sent.map((t) => t.purpose)).toEqual(['final-bill', 'close-tab', 'close-tab']);
+    expect(world.fake.sent.map((t) => t.purpose)).toEqual(['final-bill', 'close-tab']);
     const closeCall = world.fake.calls.find((c) => c.method === 'prepareCloseTab')!.input as any;
-    expect(closeCall.payer).toBe(world.feePayer);
-    expect(world.fake.tabs.has(world.tab)).toBe(false); // deposits back, Tab gone
+    expect(closeCall).toEqual({ tab: world.tab }); // no payer: the closes create nothing
+    expect(world.fake.feePayers.find((f) => f.purpose === 'close-tab')!.feePayer).toBe(world.feePayer);
+    expect(world.fake.tabs.has(world.tab)).toBe(false); // deposits back to their recorded payers, Tab gone
   });
 
   it('a failure sending the closes never fails the close request it rides behind', async () => {
-    const world = sellerWorld({ kit: { collectOnFinalBill: true, failCloses: true } });
+    const world = sellerWorld({ kit: { settleOnFinalBill: true, failCloses: true } });
     const close = fakeReqRes({ 'x-tab-voucher': await world.header(25_000, 1), [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
     await world.middleware()(close.req, close.res, vi.fn());
     await settle();
@@ -324,19 +379,56 @@ describe('tabMiddleware on an Account Tab', () => {
     expect(world.fake.tabs.get(world.tab)!.finalBilled).toBe(true);
   });
 
-  it('an ended Tab not yet collected gets its closes when it is next seen', async () => {
+  it('an ended Tab that is not settled yet gets no closes; once settled, it gets them when next seen', async () => {
     const world = sellerWorld();
     const middleware = world.middleware();
     const close = fakeReqRes({ 'x-tab-voucher': await world.header(25_000, 1), [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
     await middleware(close.req, close.res, vi.fn());
     await settle();
-    expect(world.fake.sent.map((t) => t.purpose)).toEqual(['final-bill']); // not collected: nothing to close yet
-    world.fake.collected.add(world.tab); // collected elsewhere
+    expect(world.fake.sent.map((t) => t.purpose)).toEqual(['final-bill']);
+    expect(world.fake.calls.some((c) => c.method === 'prepareCloseTab')).toBe(false); // final-billed is not settled
+    world.fake.tabs.get(world.tab)!.settled = true; // collected elsewhere, nothing owed
     const late = fakeReqRes({ 'x-tab-voucher': await world.header(26_000, 2) });
     await middleware(late.req, late.res, vi.fn());
     await settle();
     expect(late.res.statusCode).toBe(402); // the Tab is closed to new vouchers
-    expect(world.fake.sent.map((t) => t.purpose)).toEqual(['final-bill', 'close-tab', 'close-tab']);
+    expect(world.fake.sent.map((t) => t.purpose)).toEqual(['final-bill', 'close-tab']);
+  });
+
+  it('a close request with nothing unbilled sends no bill and answers nothing_to_bill with the expiry', async () => {
+    const world = sellerWorld({ frontier: { price: 25_000n, sequenceNumber: 1 } });
+    // The buyer's last voucher is exactly what the Tab already billed.
+    const state = world.fake.tabs.get(world.tab)!;
+    const { fromKitVoucher } = await import('../../account-tabs');
+    const last = fromKitVoucher({
+      payload: { channelId: world.tab, cumulativeAmount: 25_000n, sequenceNumber: 1n, quantities: [25_000n], notAfter: 0n, reference: new Uint8Array(32) },
+      voucherKey: world.buyer.address,
+      signature: new Uint8Array(64),
+    });
+    const close = fakeReqRes({ 'x-tab-voucher': voucherToHeader(last), [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
+    const next = vi.fn();
+    await world.middleware()(close.req, close.res, next);
+    expect(next).not.toHaveBeenCalled();
+    expect(close.res.statusCode).toBe(200);
+    expect(close.res.body).toMatchObject({
+      closed: false,
+      reason: 'nothing_to_bill',
+      endsAt: new Date(Number(state.expiresAt) * 1000).toISOString(),
+      endSendableAt: new Date(Number(state.endSendableAt) * 1000).toISOString(),
+    });
+    expect(world.fake.calls.some((c) => c.method === 'prepareBillTab')).toBe(false); // the program would refuse it
+    expect(world.fake.sent).toHaveLength(0);
+    expect(world.fake.tabs.get(world.tab)!.finalBilled).toBe(false);
+  });
+
+  it('a final bill goes out only with a voucher past the frontier', async () => {
+    const world = sellerWorld({ frontier: { price: 25_000n, sequenceNumber: 1 } });
+    const close = fakeReqRes({ 'x-tab-voucher': await world.header(30_000, 2), [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
+    await world.middleware()(close.req, close.res, vi.fn());
+    expect(close.res.body).toMatchObject({ closed: true, settledAmountAtomic: '30000' });
+    const bill = world.fake.calls.find((c) => c.method === 'prepareBillTab')!.input as any;
+    expect(bill.finalBill).toBe(true);
+    expect(bill.voucher.payload.cumulativeAmount).toBe(30_000n);
   });
 
   it('lockCadence.onClose off: a buyer\'s close request is still answered with the final bill', async () => {

@@ -284,6 +284,19 @@ describe('close()', () => {
     expect(tab.state.isOpen).toBe(true);
   });
 
+  it('when the seller answers nothing_to_bill, close() defers to expiry and says why', async () => {
+    const tab = await openTab(options({ closeUrl: 'https://seller.example/paid' }));
+    await tab.signNextVoucher('1000');
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({
+      closed: false, reason: 'nothing_to_bill', endsAt: '2026-12-01T12:00:00.000Z',
+    }), { status: 200 })));
+    const error = await tab.close().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TabCloseDeferredError);
+    expect((error as Error).message).toMatch(/nothing unbilled, so it sent no final bill/);
+    expect((error as Error).message).toMatch(/Its cap stays held until the Tab expires at/);
+    expect(tab.state.isOpen).toBe(true);
+  });
+
   it('with nothing signed there is nothing to bill: deferred to expiry, not a buyer-side close', async () => {
     const tab = await openTab(options());
     await expect(tab.close()).rejects.toBeInstanceOf(TabCloseDeferredError);

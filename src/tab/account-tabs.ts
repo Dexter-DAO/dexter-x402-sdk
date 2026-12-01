@@ -9,9 +9,11 @@
  *
  * `@dexterai/account/tabs` is not published yet. This file declares the kit
  * surface x402 calls, as types only, matching the kit source at
- * dexter-account `feat/kit-tabs-20261130` 0f958ab9 (`tab-vouchers.ts`,
- * `tab-state.ts`, `tab-api.ts`, `tabs.ts`) and TABS-API.md. What the kit has
- * not built yet carries a `KIT-SHAPE:` comment. The real module loads lazily
+ * dexter-account `feat/kit-tabs-20261130` b648b7d0 (`tab-vouchers.ts`,
+ * `tab-state.ts`, `tab-readers.ts`, `tab-bill.ts`, `tab-sender.ts`,
+ * `tab-api.ts`, `tabs.ts`) and TABS-API.md. Every shape here matches that
+ * source; anything assumed ahead of the kit would carry a `KIT-SHAPE:`
+ * comment, and none does at b648b7d0. The real module loads lazily
  * behind {@link loadAccountTabs}, which also converts, in one place, between
  * the kit's bigint voucher and x402's wire voucher (decimal strings, hex).
  *
@@ -193,13 +195,17 @@ export interface AccountTabState {
   tail: bigint;
   /** Cluster time of the read. */
   readAt: bigint;
+  /**
+   * The Tab ended and owes nothing more, with no settlement hold in force:
+   * its closes can run now and return every deposit (`prepareCloseTab` is
+   * empty until then).
+   */
+  settled: boolean;
 }
 
 /**
- * The standing offer, its sealed price list and its billing authority, with
- * the names TABS-API.md records for `readTabOffer` (adopted from x402).
- * KIT-SHAPE: `readTabOffer` is not in the kit source yet; `hash` and `terms`
- * (the generated `OfferTerms`) are opaque here.
+ * The standing offer, its sealed price list and its billing authority
+ * (`tab-readers.ts`). `terms` (the generated `OfferTerms`) is opaque here.
  */
 export interface TabOfferRecord {
   address: TabAddress;
@@ -224,6 +230,9 @@ export interface TabOfferRecord {
   maximumCap: bigint;
   minimumLifeSeconds: number;
   maximumLifeSeconds: number;
+  graceSeconds: number;
+  /** The offer's tail; a Tab carries the smaller of this and the buyer's ceiling. */
+  tail: bigint;
 }
 
 // ── The buyer's commit ──────────────────────────────────────────────────
@@ -258,12 +267,15 @@ export interface TabOpenReview {
   lines: readonly string[];
 }
 
-/**
- * One step of the buyer's setup (the kit's `TabSetupStep`, accepted by CREDIT
- * SEAT 2). KIT-SHAPE: the type of `step` (assumed a short string id).
- */
-export interface TabSetupStep {
-  step: string;
+/** The seller's one-approval setup steps (`prepareSellerTabSetup`). */
+export type SellerTabSetupStepName = 'receiving-custody' | 'billing-key' | 'price-list' | 'offer';
+
+/** The buyer's own-line setup steps (a `needs-setup` answer). */
+export type BuyerTabSetupStepName = 'own-facility' | 'own-line' | 'own-terms';
+
+/** One setup step (the kit's `TabSetupStep`). */
+export interface TabSetupStep<Name extends string = SellerTabSetupStepName | BuyerTabSetupStepName> {
+  step: Name;
   /** What the step does, in words a person can act on. */
   statement: string;
   instructions: readonly TabInstruction[];
@@ -290,7 +302,7 @@ export interface RecordedOpenTab {
 /** The buyer's own line does not exist yet: the steps, never an error about a facility. */
 export interface OpenTabNeedsSetup {
   status: 'needs-setup';
-  steps: readonly TabSetupStep[];
+  steps: readonly TabSetupStep<BuyerTabSetupStepName>[];
 }
 
 export type OpenTabPreparation = PreparedOpenTab | RecordedOpenTab | OpenTabNeedsSetup;
@@ -302,16 +314,21 @@ export interface PrepareBillTabInput {
   voucher: KitSignedVoucher;
   billingKey: TabSigner;
   payer: TabSigner;
-  /** The seller's close: the Tab ends with this bill. */
+  /**
+   * The seller's close: the Tab ends with this bill. Like every bill it must be
+   * forward of the billed frontier and move the price (`TallyNotForward`,
+   * `TallyPriceUnmoved`), so a seller with nothing unbilled cannot final-bill.
+   */
   finalBill?: boolean;
-  collect?: boolean;
+  serviceWithoutPool?: boolean;
 }
 
 export interface PreparedTabBill {
   instructions: readonly TabInstruction[];
   /** `segment` is the segment's number. */
   step: { segment: number; price: bigint; increase: bigint };
-  tab: TabAddress;
+  /** The Tab's state the bill was prepared from. */
+  tab: AccountTabState;
 }
 
 export interface PreparedTabStep {
@@ -338,9 +355,9 @@ export interface AccountTabsKit {
 
   /** `undefined` when no Tab is there (never committed, or closed after it ended). */
   readTab(rpc: TabsRpc, tab: TabAddress, options?: { abortSignal?: AbortSignal }): Promise<AccountTabState | undefined>;
-  /** KIT-SHAPE: not in the kit source yet (Part 2); assumed to throw a coded refusal when no offer is there. */
+  /** Throws `TAB_OFFER_NOT_FOUND` when no offer is there. */
   readTabOffer(rpc: TabsRpc, offer: TabAddress): Promise<TabOfferRecord>;
-  /** KIT-SHAPE: not in the kit source yet (Part 2's signature). `'recorded'` once the frontier covers the voucher. */
+  /** `'recorded'` once the frontier covers the voucher. */
   readTabBill(rpc: TabsRpc, tab: TabAddress, voucher: KitSignedVoucher): Promise<'recorded' | 'unobserved'>;
   /** Throws a coded refusal; `billingAuthority`, if given, must equal the Tab's. */
   checkTabForSeller(
@@ -369,36 +386,55 @@ export interface AccountTabsKit {
   prepareOpenTab(rpc: TabsRpc, input: PrepareOpenTabInput): Promise<OpenTabPreparation>;
   prepareBillTab(rpc: TabsRpc, input: PrepareBillTabInput): Promise<PreparedTabBill>;
   /** Call once `readTab` reports `endSendableAt` reached. */
-  prepareEndTab(rpc: TabsRpc, input: { tab: TabAddress; payer: TabSigner }): Promise<PreparedTabStep>;
+  prepareEndTab(rpc: TabsRpc, input: { tab: TabAddress; payer: TabSigner; serviceWithoutPool?: boolean }): Promise<PreparedTabStep>;
   /**
-   * The closes of an ended Tab, in order; every deposit returns to its payer.
-   * KIT-SHAPE: the return as `{ instructions }` steps, and empty while no step
-   * can apply yet (TABS-API says each step "does nothing while its conditions
-   * fail").
+   * The closes of an ended Tab, in order, as one set of instructions; empty
+   * until the Tab is `settled` (and once it is gone). The closes create
+   * nothing, so there is no payer: every deposit returns to the payer
+   * recorded for it, and the transaction's fee payer pays only the fee.
    */
-  prepareCloseTab(rpc: TabsRpc, input: { tab: TabAddress; payer: TabSigner }): Promise<readonly PreparedTabStep[]>;
+  prepareCloseTab(rpc: TabsRpc, input: { tab: TabAddress }): Promise<PreparedTabStep>;
   /**
    * The buyer's on-chain close request (`request_tab_close`). Declared for a
    * later kit version and UNUSED by x402: the instruction exists only on
    * `wip/buyer-close-20261130`, not on integration or any served validator.
-   * KIT-SHAPE: the input as `tab-api.ts` declares it.
    */
-  prepareRequestTabClose?(input: {
-    rpc: TabsRpc;
+  prepareRequestTabClose?(rpc: TabsRpc, input: {
     tab: TabAddress;
-    feePayer: TabSigner;
+    payer: TabSigner;
     by: TabCloseRequester;
     abortSignal?: AbortSignal;
   }): Promise<PreparedRequestTabClose>;
 
   /**
-   * The ready sender (CREDIT SEAT 2: nobody writes one): lands a prepared
-   * transaction with the given fee payer and resolves with its signature once
-   * confirmed. KIT-SHAPE: the name `createTabSender` and its `{ rpc, feePayer }`
-   * input.
+   * The ready sender (`tab-sender.ts`; CREDIT SEAT 2: nobody writes one). Each
+   * call builds one native v1 transaction, signs it with the fee payer and
+   * every signer its instructions carry, sends and rebroadcasts it, and
+   * resolves with its signature at `commitment` (`'confirmed'` by default).
+   * Refusals are coded Errors carrying `signature`: `TAB_SEND_REFUSED`,
+   * `TAB_SEND_FAILED`, `TAB_SEND_EXPIRED`.
    */
-  createTabSender(input: { rpc: TabsRpc; feePayer: TabSigner }): TabTransactionSender;
+  createTabSender(input: {
+    rpc: TabsRpc;
+    feePayer: TabSigner;
+    commitment?: 'confirmed' | 'finalized';
+    priorityFeeLamports?: bigint;
+    pollMs?: number;
+  }): KitTabSender;
 }
+
+/** The kit's `TabSender`. `purpose` is a label only. */
+export type KitTabSender = (transaction: { instructions: readonly TabInstruction[]; purpose?: string }) => Promise<string>;
+
+/**
+ * The kit sender's refusal codes. Each means "not known to have landed": a
+ * caller that may have landed something reads the chain before treating it
+ * as unsent (for a bill, `readTabBill`).
+ * - `TAB_SEND_REFUSED`: the node refused it before it ran (preflight included).
+ * - `TAB_SEND_FAILED`: it ran and failed.
+ * - `TAB_SEND_EXPIRED`: its blockhash expired without it being seen.
+ */
+export type TabSendRefusalCode = 'TAB_SEND_REFUSED' | 'TAB_SEND_FAILED' | 'TAB_SEND_EXPIRED';
 
 // ── Sending ─────────────────────────────────────────────────────────────
 
@@ -407,11 +443,13 @@ export type TabTransactionPurpose = 'open-tab' | 'bill-tab' | 'final-bill' | 'en
 
 /**
  * Lands one transaction and resolves with its signature once confirmed. The
- * kit never signs or sends; the signers it was given are embedded in the
- * instructions. The kit's `createTabSender({ rpc, feePayer })` is the sender
- * x402 uses when the caller passes none. A thrown error means "not known to
- * have landed": x402 then reads the chain (`readTabBill`) before treating a
- * bill as unsent.
+ * kit's preparations never sign or send; the signers they were given are
+ * embedded in the instructions. When the caller passes no sender, x402 uses
+ * the kit's `createTabSender({ rpc, feePayer })`, adapted to this shape (it
+ * reads only `instructions` and `purpose`). A thrown error, the kit's
+ * `TAB_SEND_REFUSED` / `TAB_SEND_FAILED` / `TAB_SEND_EXPIRED` included, means
+ * "not known to have landed": x402 then reads the chain (`readTabBill`)
+ * before treating a bill as unsent.
  */
 export type TabTransactionSender = (transaction: {
   rpc: TabsRpc;
@@ -496,7 +534,9 @@ export function addressBytes(address: TabAddress): Uint8Array {
  * The kit as x402 calls it: the same functions, with vouchers in x402's wire
  * form. The only place the two voucher forms meet.
  */
-export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVoucher' | 'verifyTabVoucher' | 'prepareBillTab'> {
+export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVoucher' | 'verifyTabVoucher' | 'prepareBillTab' | 'createTabSender'> {
+  /** The kit's ready sender, adapted to x402's `TabTransactionSender`. */
+  createTabSender(input: { rpc: TabsRpc; feePayer: TabSigner }): TabTransactionSender;
   readTabBill(rpc: TabsRpc, tab: TabAddress, voucher: SignedVoucher): Promise<'recorded' | 'unobserved'>;
   signTabVoucher(input: {
     tab: AccountTabState;
@@ -536,7 +576,10 @@ function adapt(kit: AccountTabsKit): TabsKit {
     prepareBillTab: (rpc, input) => kit.prepareBillTab(rpc, { ...input, voucher: toKitVoucher(input.voucher) }),
     prepareEndTab: (rpc, input) => kit.prepareEndTab(rpc, input),
     prepareCloseTab: (rpc, input) => kit.prepareCloseTab(rpc, input),
-    createTabSender: (input) => kit.createTabSender(input),
+    createTabSender: (input) => {
+      const kitSender = kit.createTabSender({ rpc: input.rpc, feePayer: input.feePayer });
+      return ({ instructions, purpose }) => kitSender({ instructions, purpose });
+    },
   };
 }
 
