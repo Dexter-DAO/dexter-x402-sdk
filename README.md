@@ -43,6 +43,7 @@ A Tab is a Running Tab on the Dexter Account. The buyer's operator opens it with
 
 ```ts
 import { payUrlWithTab } from '@dexterai/x402/tab';
+import { createTabSender } from '@dexterai/account/tabs';
 
 const tabs = new Map();                          // one open tab per seller, reused across calls
 const { result, tab } = await payUrlWithTab(
@@ -51,7 +52,8 @@ const { result, tab } = await payUrlWithTab(
   {
     account,                                     // principal, operator, permission, operator key
     rpc,                                         // a @solana/kit RPC
-    send,                                        // lands a prepared transaction, returns its signature
+    numbers,                                     // a durable order-number store (file or database)
+    send: createTabSender({ rpc, feePayer }),    // the default when omitted
     perUnitCap: '0.01',
     totalCap: '1.00',
     tabs,
@@ -63,7 +65,7 @@ await tab?.close();                              // asks the seller for its fina
 
 The seller's principal and its standing offer come off the wire from the URL's own `402` challenge, never from your code. The rest of the offer (price list, limits, life, the seller's fee rate, billing authority) is read from chain. A Tab pays from the buyer's own cash by default; pass `funding: { lender }` to open it on a lender's line. If the buyer's own line does not exist yet, `openTab` throws `TabNeedsSetupError` carrying the setup steps, and nothing is sent.
 
-The buyer cannot close a Tab on chain yet: `close()` asks the seller over HTTP to send its final bill, and otherwise the Tab ends at its expiry. Called after expiry, `close()` ends the Tab on chain itself.
+The buyer cannot close a Tab on chain yet: `close()` asks the seller over HTTP to send its final bill, and otherwise the Tab ends at its expiry. Until then the cap stays held; `close()` throws `TabCloseDeferredError` with the expiry time, and called after expiry it ends the Tab on chain itself. The on-chain buyer close comes in a later kit version. The request and the seller's answer are specified in [docs/tab-scheme.md](./docs/tab-scheme.md).
 
 ---
 
@@ -76,7 +78,9 @@ Install the SDK with `@dexterai/account`, the Dexter Account kit. It is an optio
 npm install @dexterai/x402 @dexterai/account
 ```
 
-A buyer needs a Dexter Account with an operator: the principal, the operator, the operator's permission and the operator key that signs. A passkey owner approves that permission once, when it is granted; no passkey prompt happens per Tab. The kit prepares each transaction and never signs or sends one, so you also pass `send`, a function that lands a prepared transaction and returns its signature (your blockhash, fee and retry policy).
+A buyer needs a Dexter Account with an operator: the principal, the operator, the operator's permission and the operator key that signs. A passkey owner approves that permission once, when it is granted; no passkey prompt happens per Tab.
+
+Two more things go with every `openTab`. `numbers` is the kit's order-number store, and it must be durable (a file or database store, never an in-memory one): it is what stops a crash between preparing and landing the commit from opening a second Tab when you retry. `send` lands each prepared transaction; leave it out and x402 uses the kit's ready sender, `createTabSender({ rpc, feePayer })`, so nobody writes one.
 
 Without `@dexterai/account` installed, every Tab call fails with `AccountTabsUnavailableError`, which names the package.
 
@@ -88,7 +92,17 @@ To inspect a seller's offer before you spend, `resolveTabTerms(url)` reads the t
 
 Selling on Tabs takes one setup on the Dexter Account: the seller's owner approves `prepareSellerTabSetup` from `@dexterai/account/tabs` once. That one approval opens the receiving custody where the seller's money lands, sets the billing key the seller's server signs bills with, posts the price list, and posts the standing offer buyers open Tabs under. The default price list is amount-only (one meter, one base unit at price 1), which is what x402 vouchers use.
 
-The seller middleware then checks each voucher against its Tab on chain before admitting paid work, and bills accepted vouchers with the billing key: when the unbilled amount passes `lockCadence.thresholdAtomic`, when a response ends, and at once if the buyer's owner stops the voucher key. A voucher from a stopped key, or past the last moment it can be billed, is refused. `tabOrExactMiddleware` advertises both a tab and a one-shot price in a single `402`, so callers can use either payment route.
+The seller middleware then checks each voucher against its Tab on chain before admitting paid work, and bills accepted vouchers with the billing key:
+
+- before the route runs, when a voucher would leave `billBeforeDeliveryAtomic` (default 0.10 USDC) or more unbilled; if that bill fails, the request is refused and nothing is delivered;
+- as work is delivered, when the unbilled amount reaches `lockCadence.thresholdAtomic`;
+- with the final bill when the Tab is closed (`lockCadence.onClose`, on by default; it means the buyer's close request, not a response ending).
+
+The Tab's own tail, when it has one, caps both triggers. A voucher from a stopped key, or past the last moment it can be billed, is refused. After the final bill, once the Tab's bills are collected, the middleware sends the closes with the seller's fee payer, so the deposits the seller put up come back; a keeper is only the backstop.
+
+Unbilled work is at risk today. Until the kit's stopping work lands, an owner who revokes the buyer agent's permission makes every later bill on that Tab fail at once, with no grace period. Whatever you delivered against vouchers you had not billed yet is lost. Keep `billBeforeDeliveryAtomic` as low as your traffic allows.
+
+`tabOrExactMiddleware` advertises both a tab and a one-shot price in a single `402`, so callers can use either payment route.
 
 ```ts
 import {
@@ -98,6 +112,7 @@ import {
   openSse,
 } from '@dexterai/x402/tab/seller';
 import type { X402Request } from '@dexterai/x402/server';
+import { createTabSender } from '@dexterai/account/tabs';
 
 const ledgerDir = process.env.TAB_LEDGER_DIR;
 const channelIdCutover = process.env.TAB_CHANNEL_ID_CUTOVER;
@@ -113,8 +128,8 @@ app.get('/paid/tick',
     sellerPubkey,           // the seller's principal
     offer,                  // the standing offer from prepareSellerTabSetup
     billingKey,             // signs bills
-    feePayer,               // pays bill fees
-    send,                   // lands a prepared transaction, returns its signature
+    feePayer,               // pays bill and close fees
+    send: createTabSender({ rpc, feePayer }),   // the default when omitted
     network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
     perUnit: '0.01',
     ledger,

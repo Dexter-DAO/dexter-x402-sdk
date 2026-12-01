@@ -18,18 +18,25 @@ Not for publish: waits on `@dexterai/account/tabs` and its public availability.
   used until the kit ships.
 - `@dexterai/account` (`>=0.1.0-next.0`) is a new optional peer dependency. `@dexterai/vault` is no longer a peer
   or development dependency; nothing in the package imports it.
-- Buyer: `openTab` takes `account`, `rpc`, `send` and `offer` in place of `vault`; `funding` defaults to `'own'`;
-  `TabNeedsSetupError`, `TabOfferNotUsableError`, `TabLimitExceededError` and `TabCloseDeferredError` are new.
-  `close()` asks the seller over HTTP (`x-tab-close: final-bill`) to send its final bill, or ends the Tab on
-  chain after expiry.
-- Seller: `tabMiddleware` and `tabOrExactMiddleware` take `rpc`, `offer`, `billingKey`, `feePayer` and `send`;
-  `lockCadence` drives on-chain bills. `SellerTab.voucherKey`, `voucherKeyStatus` and `lastBillableAt` are new;
-  `sessionPublicKey` is a deprecated alias of `voucherKey`. A stopping voucher key is billed at once; a stopped
-  one, or one past its last billable moment, is refused. `tabChallengeMiddleware` takes `offer` and calls no
+- Buyer: `openTab` takes `account`, `rpc`, `numbers` (a durable order-number store, required) and `offer` in
+  place of `vault`; `send` is optional (default: the kit's `createTabSender({ rpc, feePayer })`); `funding`
+  defaults to `'own'`. `TabNeedsSetupError` (carrying the kit's steps), `TabOfferNotUsableError`,
+  `TabLimitExceededError` and `TabCloseDeferredError` are new. `close()` asks the seller over HTTP
+  (`x-tab-close: final-bill`) to send its final bill, or ends the Tab on chain once that can be sent after
+  expiry. The wire is specified in `docs/tab-scheme.md`.
+- Seller: `tabMiddleware` and `tabOrExactMiddleware` take `rpc`, `offer`, `billingKey` and `feePayer` (`send`
+  optional). `lockCadence` drives on-chain bills; `onClose` means the final bill when the Tab is closed.
+  `billBeforeDeliveryAtomic` (new, default 0.10 USDC) bills a large voucher before the route runs and refuses
+  the request with `402 voucher_unbillable` if that bill fails; the Tab's tail caps both triggers. After the
+  final bill, once collected, the middleware sends the closes with the seller's fee payer.
+  `SellerTab.voucherKey` (an address), `voucherKeyStatus` and `billableUntil` are new; `sessionPublicKey` is a
+  deprecated alias returning the voucher key's bytes. A stopped voucher key, one past `billableUntil`, or a
+  stopping key above `billableUpToAmount` is refused. `tabChallengeMiddleware` takes `offer` and calls no
   facilitator; the 402 tab entry carries the offer as `extra.offer`.
-- `SignedVoucher` carries `voucherKey` and `signature`; `VoucherPayload` adds `quantities`, `notAfter` and
-  `reference`. Channel ids are Tab addresses (base58). Channel ledger entries are version 2; entries written by
-  an earlier SDK are refused on read.
+- `SignedVoucher` carries `voucherKey` (an address) and `signature`; `VoucherPayload` adds `quantities`,
+  `notAfter` and `reference`. x402 keeps them in wire form (decimal strings, hex) and converts to the kit's
+  bigint voucher in one place. Channel ids are Tab addresses (base58). Channel ledger entries are version 2;
+  entries written by an earlier SDK are refused on read.
 - `TabTerms` (the 402 descriptor) is renamed `TabOfferTerms`, with `offer`, a Running Tab `settlement` and
   `credit`. `TabTerms` remains as a deprecated alias.
 

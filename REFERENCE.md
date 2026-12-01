@@ -47,7 +47,7 @@ import { toAtomicUnits, fromAtomicUnits } from '@dexterai/x402/utils';
 
 ## Tabs (buyer)
 
-A Tab is a Running Tab on the Dexter Account. The buyer's operator opens it with one commit under the seller's standing offer; the operator key signs every voucher; the seller bills on chain with its own billing key. The kit (`@dexterai/account/tabs`) prepares each transaction and never sends one, so the buyer passes `send`: a function that lands a prepared transaction and returns its signature.
+A Tab is a Running Tab on the Dexter Account. The buyer's operator opens it with one commit under the seller's standing offer; the operator key signs every voucher; the seller bills on chain with its own billing key. The kit (`@dexterai/account/tabs`) prepares each transaction and never sends one; x402 lands them with the kit's ready sender, `createTabSender({ rpc, feePayer })`, unless you pass your own `send`.
 
 ### `openTab(options) → Promise<Tab>`
 
@@ -55,7 +55,7 @@ A Tab is a Running Tab on the Dexter Account. The buyer's operator opens it with
 |---|---|---|
 | `account` | `TabAccount` | `{ principal, operator, mandate, operatorKey }`: the buyer's principal, the operator, the operator's permission, and the operator key signer |
 | `rpc` | `TabsRpc` | A `@solana/kit` RPC |
-| `send` | `TabTransactionSender` | Lands a prepared transaction and returns its signature |
+| `send` | `TabTransactionSender` | Optional. Lands a prepared transaction and returns its signature. Default: the kit's `createTabSender({ rpc, feePayer })` |
 | `network` | `'solana:mainnet'` | |
 | `seller` | `string` | The seller's principal (the `402`'s `payTo`) |
 | `offer` | `string` | The seller's standing offer (the `402` tab entry's `extra.offer`) |
@@ -64,7 +64,7 @@ A Tab is a Running Tab on the Dexter Account. The buyer's operator opens it with
 | `sessionDuration` | `number` | Seconds until the Tab expires, within the offer's life. Default 3600 |
 | `funding` | `'own' \| { lender }` | Default `'own'`: the buyer's own cash. `{ lender }` opens the Tab on a lender's line |
 | `feePayer` | `TabSigner` | Pays the commit's fees and deposits. Default: `account.operatorKey` |
-| `numbers` | `TabNumberStore` | The kit's order-number store, so a retried open reuses its order number |
+| `numbers` | `TabNumberStore` | Required. The kit's order-number store; it must be durable (a file or database store, never in-memory), because it is what stops a crash between preparing and landing the commit from opening a second Tab on retry |
 | `closeUrl` | `string` | A URL behind the seller's middleware for `close()`. Default: the last URL the handle streamed from or was opened for |
 
 Before preparing anything, `openTab` reads the offer from chain and refuses one that belongs to another seller, is paused, or does not post the amount-only price list (`TabOfferNotUsableError`). When the buyer's own line does not exist yet, it throws `TabNeedsSetupError`; its `setup` carries the kit's steps, and nothing was sent.
@@ -75,20 +75,21 @@ The returned `Tab`:
 - `state`: `{ isOpen, spent, remaining, expiresInSec }`, in human units.
 - `signNextVoucher(incrementAtomic)`: signs the next cumulative voucher. On an amount-only Tab its `quantities` is `[cumulativeAmount]`. Throws `TabLimitExceededError` past `perUnitCap`, the cap or the expiry, without signing.
 - `stream(url, init)`: signs a voucher for `perUnitCap`, sends it as `X-Tab-Voucher`, and yields the seller's SSE chunks.
-- `close()`: the buyer cannot close a Tab on chain yet. `close()` asks the seller over HTTP (`x-tab-close: final-bill`, with the last voucher) to send its final bill, and returns `{ settledAmount, settleTx, endedBy: 'seller-final-bill' }`. If the seller does not answer with a final bill, or nothing was signed, it throws `TabCloseDeferredError` and the handle stays open: the cap stays held until the Tab expires. Called after expiry, `close()` ends the Tab on chain (`prepareEndTab`) and returns `endedBy: 'end-after-expiry'`. `grossAmount`, `feeAmount` and `netAmount` are present when the seller reports them.
+- `close()`: the buyer cannot close a Tab on chain yet. `close()` asks the seller over HTTP (`x-tab-close: final-bill`, with the last voucher) to send its final bill, and returns `{ settledAmount, settleTx, endedBy: 'seller-final-bill' }`. If the seller does not answer with a final bill, or nothing was signed, it throws `TabCloseDeferredError` and the handle stays open; its message says the cap stays held until the Tab expires, with the time. Called once `readTab` reports `endSendableAt` reached, `close()` ends the Tab on chain (`prepareEndTab`) and returns `endedBy: 'end-after-expiry'`. The on-chain buyer close comes in a later kit version. The wire is specified in [docs/tab-scheme.md](./docs/tab-scheme.md). `grossAmount`, `feeAmount` and `netAmount` are present when the seller reports them.
 
 ### `payUrlWithTab(url, init, opts) → Promise<{ result, tab }>`
 
-Opens (or reuses) a Tab with the seller and standing offer discovered from the URL's `402` challenge, and pays. `opts`: `{ account, rpc, send, perUnitCap, totalCap, tabs, sessionDuration?, funding?, feePayer?, numbers? }`. Reuse one `tabs` map across calls to keep a single open Tab per seller. A seller quote above `perUnitCap` is refused before any chain step.
+Opens (or reuses) a Tab with the seller and standing offer discovered from the URL's `402` challenge, and pays. `opts`: `{ account, rpc, numbers, perUnitCap, totalCap, tabs, send?, sessionDuration?, funding?, feePayer? }`. Reuse one `tabs` map across calls to keep a single open Tab per seller. A seller quote above `perUnitCap` is refused before any chain step.
 
 ```ts
 import { payUrlWithTab } from '@dexterai/x402/tab';
+import { createTabSender } from '@dexterai/account/tabs';
 
 const tabs = new Map();
 const { result, tab } = await payUrlWithTab(
   'https://api.example.com/paid/infer',
   { method: 'GET' },
-  { account, rpc, send, perUnitCap: '0.01', totalCap: '1.00', tabs },
+  { account, rpc, numbers, send: createTabSender({ rpc, feePayer }), perUnitCap: '0.01', totalCap: '1.00', tabs },
 );
 await tab?.close();
 ```
@@ -142,7 +143,7 @@ app.get('/paid/tick',
     offer,                  // the standing offer
     billingKey,             // signs bills
     feePayer,               // pays bill fees
-    send,                   // lands a prepared transaction, returns its signature
+    send: createTabSender({ rpc, feePayer }),   // the default when omitted
     network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
     perUnit: '0.01',
     ledger,
@@ -213,17 +214,20 @@ For a tab-only endpoint, compose the two middlewares directly: `tabChallengeMidd
 | `offer` | `string` | The standing offer. Every Tab served must be under it |
 | `billingKey` | `TabSigner` | The seller's billing key; signs every bill |
 | `feePayer` | `TabSigner` | Pays bill fees |
-| `send` | `TabTransactionSender` | Lands a prepared transaction and returns its signature |
+| `send` | `TabTransactionSender` | Optional. Default: the kit's `createTabSender({ rpc, feePayer })` |
 | `perUnit`, `network` | | Price per unit and network |
 | `ledger`, `ledgerSafetyMode`, `leaseTtlMs` | | Durable channel state and its safety contract (above) |
 | `maxPerVoucherAtomic` | `AtomicAmount` | Largest single voucher increment accepted. Default 100 × `perUnit` |
-| `lockCadence` | `{ thresholdAtomic?, onClose? }` | The billing dial: bill when the delivered amount not yet billed reaches `thresholdAtomic` (default 0.10 USDC), and when each response ends if `onClose` (default true) |
+| `lockCadence` | `{ thresholdAtomic?, onClose? }` | The billing dial. `thresholdAtomic` (default 0.10 USDC): bill when the delivered amount not yet billed reaches it. `onClose` (default true): send the final bill when the Tab is closed (the buyer's close request), not when a response closes; when false the close request is declined |
+| `billBeforeDeliveryAtomic` | `AtomicAmount` | Default 0.10 USDC. When a voucher would leave this much or more unbilled, bill it on chain before the route runs; if that bill fails, refuse with `402 voucher_unbillable` and deliver nothing. A new option, not a reuse of `maxPerVoucherAtomic` (which only refuses oversized vouchers) |
 
-For every voucher the middleware reads the Tab (`readTab`), checks that it is this seller's Tab under this offer, and verifies the voucher against it (`verifyTabVoucher`: signature, voucher key, forward rule against the billed frontier and the last accepted voucher, cap, `notAfter`, sequence). The route then gets `requireTab(req)`: a `SellerTab` with `channelId` (the Tab's address), `voucherKey` (`sessionPublicKey` remains as a deprecated alias returning the same bytes), `voucherKeyStatus`, `lastBillableAt`, `cumulative()`, `deliveredCumulative()`, `recordDelivered()` and `charge()`.
+For every voucher the middleware reads the Tab (`readTab`), checks that it is this seller's Tab under this offer, and verifies the voucher against it (`verifyTabVoucher`: signature, voucher key, forward rule against the billed frontier and the last accepted voucher, cap, `notAfter`, sequence). The route then gets `requireTab(req)`: a `SellerTab` with `channelId` (the Tab's address), `voucherKey` (the key's address; `sessionPublicKey` remains as a deprecated alias returning its 32 public-key bytes), `voucherKeyStatus`, `billableUntil`, `cumulative()`, `deliveredCumulative()`, `recordDelivered()` and `charge()`.
 
-The buyer's owner can stop the operator's voucher key. When the Tab reads `stopping`, the middleware admits the voucher and bills it at once; a voucher from a `stopped` key, or presented after its last billable moment, is refused with `402 voucher_key_stopped`.
+The buyer's owner can stop the operator's voucher key. A voucher from a `stopped` key, presented after `billableUntil`, or (for a `stopping` key) above `billableUpToAmount`, is refused with `402 voucher_key_stopped`. When the Tab reads `stopping`, the middleware admits the voucher and bills it at once. Until the kit's stopping work (lane 6) lands, the kit never reports `stopping`: a stop takes effect at once.
 
-Bills are best-effort and never block a response. A bill whose reply is lost is settled by reading the chain (`readTabBill`), so a voucher is never billed twice blind. A request carrying `x-tab-close: final-bill` is the buyer's close request: the middleware sends the final bill (`finalBill`), answers `{ closed: true, settleTx, settledAmountAtomic }`, and does not run the route.
+Unbilled work is at risk today. Until that stopping work lands, an owner who revokes the buyer agent's permission makes every later bill on the Tab fail at once, with no grace period, and whatever was delivered against unbilled vouchers is lost. That is why the middleware bills before delivering anything at or above `billBeforeDeliveryAtomic`. The Tab's own tail (`TabState.tail`, when set) caps both that trigger and `thresholdAtomic`: unbilled work never passes it.
+
+The cadence bills are best-effort and never block a response. A bill whose reply is lost is settled by reading the chain (`readTabBill`), so a voucher is never billed twice blind. A request carrying `x-tab-close: final-bill` is the buyer's close request: the middleware sends the final bill (`finalBill`), answers `{ closed: true, settleTx, settledAmountAtomic }`, and does not run the route ([docs/tab-scheme.md](./docs/tab-scheme.md) specifies the wire). Once the ended Tab's bills are collected, the middleware sends its closes (`prepareCloseTab`) with the seller's fee payer, returning the deposits the seller put up; a failure there never fails a request, and a keeper is the backstop.
 
 ---
 
@@ -376,7 +380,7 @@ Tabs no longer use the Vault. `@dexterai/vault` is no longer a peer dependency; 
 
 Buyers:
 
-1. Replace `vault` with `account` (`{ principal, operator, mandate, operatorKey }`), and pass `rpc` and `send`. Pass the seller's `offer` to `openTab`; `payUrlWithTab` reads it from the `402`.
+1. Replace `vault` with `account` (`{ principal, operator, mandate, operatorKey }`), and pass `rpc` and a durable `numbers` store (`send` is optional). Pass the seller's `offer` to `openTab`; `payUrlWithTab` reads it from the `402`.
 2. Remove `reserveFinalVoucherV2`, `revolvingCapacity`, `onLiveSession` and `facilitatorUrl`. Nothing is reserved per voucher: the whole cap is held when the Tab opens. A buyer can hold several Tabs with one seller.
 3. `funding` defaults to `'own'`. Catch `TabNeedsSetupError` for an account without its own line.
 4. `SessionScopeExceededError` is now `TabLimitExceededError`. `close()` asks the seller for its final bill and throws `TabCloseDeferredError` when it cannot close yet; `TabCloseResult.sessionRevoked` is gone and `endedBy` is new.
@@ -385,8 +389,8 @@ Buyers:
 Sellers:
 
 1. Approve `prepareSellerTabSetup` once (custody, billing key, price list, offer).
-2. Replace `connection` with `rpc`, and pass `offer`, `billingKey`, `feePayer` and `send` to `tabMiddleware`/`tabOrExactMiddleware`, and `offer` to `tabChallengeMiddleware`. Drop `settle` and the tab rail's `facilitatorUrl` (the exact rail keeps it).
-3. `lockCadence` now drives on-chain bills from your billing key instead of facilitator locks.
+2. Replace `connection` with `rpc`, and pass `offer`, `billingKey` and `feePayer` (and optionally `send`) to `tabMiddleware`/`tabOrExactMiddleware`, and `offer` to `tabChallengeMiddleware`. Drop `settle` and the tab rail's `facilitatorUrl` (the exact rail keeps it).
+3. `lockCadence` now drives on-chain bills from your billing key instead of facilitator locks; `onClose` means the final bill when the Tab is closed. `billBeforeDeliveryAtomic` is new.
 4. Ledger keys are Tab addresses and stored entries are version 2. Entries written by a pre-Account SDK are refused on read.
 
 Removed: `@dexterai/x402/tab/adapters/solana`, `tabFromGrant`, `resumeTab`, `armTabOpen`, `DEFAULT_FACILITATOR_URL` (from `./tab`), the session, message, instruction and FINAL V2 reservation exports, `parseRegistration`, `verifyRegistrationOnChain`, `verifyVoucherSignature`, `enforceScope`, `InvalidRegistrationError`, `OnChainVerificationError`, `InvalidVoucherSignatureError`, `HistoricalV1MigrationRequiredError`, `LiveSessionExistsError`, and `OnChainLedgerSnapshot`.
