@@ -339,13 +339,43 @@ describe('tabMiddleware on an Account Tab', () => {
     expect(world.fake.sent.map((t) => t.purpose)).toEqual(['final-bill', 'close-tab', 'close-tab']);
   });
 
-  it('lockCadence.onClose off: the close request is declined and no final bill is sent', async () => {
+  it('lockCadence.onClose off: a buyer\'s close request is still answered with the final bill', async () => {
     const world = sellerWorld();
     const close = fakeReqRes({ 'x-tab-voucher': await world.header(25_000, 1), [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
     await world.middleware({ lockCadence: { onClose: false } })(close.req, close.res, vi.fn());
-    expect(close.res.statusCode).toBe(409);
-    expect(close.res.body.error).toBe('final_bill_declined');
+    expect(close.res.statusCode).toBe(200);
+    expect(close.res.body.closed).toBe(true);
+    expect(world.fake.sent).toEqual([{ purpose: 'final-bill', kinds: ['final-bill'] }]);
+    expect(world.fake.tabs.get(world.tab)!.finalBilled).toBe(true);
+  });
+
+  it('a response end bills what the threshold says is due, without ending the Tab', async () => {
+    const world = sellerWorld();
+    const ledger = new InMemoryChannelLedger();
+    const middleware = world.middleware({ ledger, lockCadence: { thresholdAtomic: '20000' } });
+    const { req, res } = fakeReqRes({ 'x-tab-voucher': await world.header(50_000, 1) });
+    await middleware(req, res, vi.fn());
+    // The delivery-time bill fails, so the response end is what bills.
+    const real = world.fake.kit.prepareBillTab;
+    let failNext = true;
+    world.fake.kit.prepareBillTab = async (rpc, input) => {
+      if (failNext) { failNext = false; throw new Error('rpc unavailable'); }
+      return real(rpc, input);
+    };
+    const meter = openSse(res, { tab: requireTab(req), perUnit: '0.01' });
+    await meter.charge(); meter.send('a');
+    await meter.charge(); meter.send('b'); // 0.02 delivered: the threshold bill is attempted and fails
+    await settle();
     expect(world.fake.sent).toHaveLength(0);
+    await meter.end();
+    res.emit('finish');
+    await settle();
+    expect(world.fake.sent).toEqual([{ purpose: 'bill-tab', kinds: ['bill'] }]);
+    const state = world.fake.tabs.get(world.tab)!;
+    expect(state.frontier.price).toBe(50_000n);
+    expect(state.finalBilled).toBe(false); // never a Tab-ending bill
+    expect(state.isOpen).toBe(true);
+    expect((await ledger.get(world.tab))?.lastCrystallizedCumulativeAtomic).toBe('50000');
   });
 
   it('without @dexterai/account installed, a voucher request fails with the typed error naming the package', async () => {

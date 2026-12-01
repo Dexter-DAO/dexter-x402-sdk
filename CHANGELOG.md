@@ -25,7 +25,9 @@ Not for publish: waits on `@dexterai/account/tabs` and its public availability.
   (`x-tab-close: final-bill`) to send its final bill, or ends the Tab on chain once that can be sent after
   expiry. The wire is specified in `docs/tab-scheme.md`.
 - Seller: `tabMiddleware` and `tabOrExactMiddleware` take `rpc`, `offer`, `billingKey` and `feePayer` (`send`
-  optional). `lockCadence` drives on-chain bills; `onClose` means the final bill when the Tab is closed.
+  optional). `lockCadence` drives on-chain bills: at the threshold as work is delivered and at each response's
+  end, never ending the Tab. A buyer's `x-tab-close` is always answered with the Tab-ending final bill;
+  `onClose` means "when the Tab is closed" and governs only a seller-initiated final bill (no such call yet).
   `billBeforeDeliveryAtomic` (new, default 0.10 USDC) bills a large voucher before the route runs and refuses
   the request with `402 voucher_unbillable` if that bill fails; the Tab's tail caps both triggers. After the
   final bill, once collected, the middleware sends the closes with the seller's fee payer.

@@ -344,13 +344,13 @@ describe('tabOrExactMiddleware', () => {
 });
 
 describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)', () => {
-  it('DISARM PIN: lockCadence { onClose: false } through the PUBLIC dual API → the close request is declined, no final bill', async () => {
+  it('DISARM PIN: lockCadence { onClose: false } through the PUBLIC dual API still answers the buyer\'s close with the final bill', async () => {
     const world = sellerWorld();
 
-    // The disarm: turn OFF the close-time bill on the tab rail via the
-    // dual wrapper's public config. This is a RUNTIME assertion on compiled
-    // behavior — it pins the exact "TS2353 at compile + emitted JS silently
-    // ignores the option, ships armed" failure the deploy was blocked on.
+    // onClose: false turns off only a seller-initiated final bill. A buyer's
+    // close request is always answered, so the buyer's cap is never left held.
+    // This is a RUNTIME assertion on compiled behavior through the dual
+    // wrapper's public config.
     const middleware = dualMw(world, { onClose: false });
 
     const signedAtomic = humanToAtomic('0.05');
@@ -373,13 +373,13 @@ describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)'
     await flushMicrotasks();
 
     await settle();
-    expect(bills(world)).toHaveLength(0); // a response ending never bills
+    expect(bills(world)).toHaveLength(0); // 0.03 delivered is below the threshold, so the response end bills nothing
     const closed = await closeRequest(world, middleware, BigInt(signedAtomic), 1);
     await settle();
-    expect(closed.statusCode).toBe(409);
-    expect(closed.body.error).toBe('final_bill_declined');
-    expect(finalBills(world)).toHaveLength(0); // disarmed: no final bill when the Tab is closed
-    expect(world.fake.tabs.get(world.tab)!.isOpen).toBe(true);
+    expect(closed.statusCode).toBe(200);
+    expect(closed.body.closed).toBe(true);
+    expect(finalBills(world)).toHaveLength(1); // the buyer's close is answered whatever onClose says
+    expect(world.fake.tabs.get(world.tab)!.finalBilled).toBe(true);
   });
 
   it('DEFAULT PRESERVED: lockCadence omitted → the final bill fires when the Tab is closed (armed by default)', async () => {
@@ -406,7 +406,7 @@ describe('tabOrExactMiddleware — lockCadence forwarding (seller billing dial)'
     await flushMicrotasks();
 
     await settle();
-    expect(bills(world)).toHaveLength(0); // onClose means the Tab closing, not a response closing
+    expect(bills(world)).toHaveLength(0); // below the threshold: the response end bills nothing
     const closed = await closeRequest(world, middleware, BigInt(signedAtomic), 1);
     await settle();
     expect(closed.statusCode).toBe(200);

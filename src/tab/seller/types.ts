@@ -122,14 +122,18 @@ export interface TabMiddlewareOptions {
    *
    * - `thresholdAtomic`: bill the latest stored voucher on chain
    *   (`bill_tally`, signed by `billingKey`) when the delivered amount not yet
-   *   billed reaches it. Best-effort and detached: a failed bill never blocks
-   *   or fails a response, and the next delivery retries. A bill whose reply
-   *   was lost is settled by reading the chain (`readTabBill`), never sent
-   *   twice blind.
-   * - `onClose`: when the Tab is closed (the buyer's `x-tab-close` request),
-   *   send the final bill, which ends the Tab. It does not mean "when a
-   *   response closes". With `onClose: false` the middleware declines the
-   *   close request and the Tab ends at its expiry.
+   *   billed reaches it, checked as work is delivered and again when each
+   *   response ends. These bills never end the Tab. Best-effort and detached:
+   *   a failed bill never blocks or fails a response, and the next delivery
+   *   or response end retries. A bill whose reply was lost is settled by
+   *   reading the chain (`readTabBill`), never sent twice blind.
+   * - `onClose`: means "when the Tab is closed". A buyer's close request
+   *   (`x-tab-close`) is always answered with the Tab-ending final bill,
+   *   whatever this says, so the buyer's cap is never left held. `onClose:
+   *   true` additionally sends the final bill when the seller's own code ends
+   *   the Tab; `onClose: false` turns only that seller-initiated final bill
+   *   off. x402 has no seller-initiated end call yet (no `SellerTab` end or
+   *   close method), so today this option has no effect.
    *
    * Defaults: `{ thresholdAtomic: humanToAtomic('0.10'), onClose: true }`.
    */

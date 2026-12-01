@@ -15,12 +15,14 @@
  *     in the ChannelLedger and puts a `SellerTab` on `req.tab`.
  *   - It bills on chain itself with the seller's billing key: before the
  *     route runs when a voucher would leave `billBeforeDeliveryAtomic` or
- *     more unbilled, at the `lockCadence` threshold as work is delivered, and
- *     at once when the Tab's voucher key is stopping. No facilitator is
+ *     more unbilled, at the `lockCadence` threshold as work is delivered and
+ *     again when each response ends (bills that never end the Tab), and at
+ *     once when the Tab's voucher key is stopping. No facilitator is
  *     involved.
  *   - A request carrying `x-tab-close: final-bill` is the buyer asking the
- *     seller to close: the middleware sends the final bill and answers with
- *     its result instead of running the route.
+ *     seller to close: the middleware always sends the final bill and answers
+ *     with its result instead of running the route, whatever
+ *     `lockCadence.onClose` says.
  *   - Once a Tab it serves has ended and been collected, it sends the closes
  *     (`prepareCloseTab`) with the seller's fee payer, getting back the
  *     deposits the seller put up. A keeper is only the backstop.
@@ -651,8 +653,8 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
         const work = async () => {
           const latest = await ledger.get(channelId);
           if (!latest) return;
-          const result = reason === 'threshold'
-            ? await maybeBillTab(latest, channelId, billing, requestCadence)
+          const result = reason === 'threshold' || reason === 'response-end'
+            ? await maybeBillTab(latest, channelId, billing, requestCadence, reason)
             : await billTabNow(latest, channelId, billing, reason);
           if (result.billed && result.billedCumulativeAtomic !== undefined) {
             await persistBackgroundMutation(advanceLastBilled(result.billedCumulativeAtomic));
@@ -666,6 +668,19 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
           );
         });
       };
+
+      // Each response's end bills (without ending the Tab) whatever the
+      // threshold says is due, so a bill missed during delivery is retried
+      // before the buyer goes quiet. Only the buyer's close request (or the
+      // seller's own decision to end) sends the Tab-ending final bill.
+      let responseEndBilled = false;
+      const billOnResponseEnd = () => {
+        if (responseEndBilled) return;
+        responseEndBilled = true;
+        queueBill('response-end');
+      };
+      res.on('close', billOnResponseEnd);
+      res.on('finish', billOnResponseEnd);
 
       // 5. Persist the accepted voucher without touching delivered (each meter
       //    charge advances delivered before its chunk is sent). The Tab's
@@ -808,13 +823,6 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
     ): Promise<void> {
       if (!state.isOpen || state.finalBilled) {
         response.status(409).json({ error: 'tab_already_closed', detail: `Tab ${channelId} is closed` });
-        return;
-      }
-      if (!cadence.onClose) {
-        response.status(409).json({
-          error: 'final_bill_declined',
-          detail: 'this seller does not send a final bill on request (lockCadence.onClose is off); the Tab ends at its expiry',
-        });
         return;
       }
       const lease = await ledger.tryAcquireLease(channelId, leaseTtlMs);

@@ -59,6 +59,8 @@ The seller does not run the route. It sends its final bill, which ends the Tab, 
 { "closed": true, "settleTx": "<the final bill's signature>", "settledAmountAtomic": "<what the Tab's bills captured>" }
 ```
 
-A seller that does not send a final bill on request answers `409` with `{ "error": "final_bill_declined" }`; a Tab already ended answers `409` with `{ "error": "tab_already_closed" }`. Until the seller answers with a final bill, the buyer's cap stays held until the Tab expires, after which anyone may end the Tab on chain.
+The seller always answers a close request with its final bill; no seller setting turns that off. A Tab already ended answers `409` with `{ "error": "tab_already_closed" }`, and a stream still live on the Tab answers `409` with `{ "error": "channel_busy" }` (retry the close). A failed final bill answers `502` with `{ "error": "final_bill_failed" }`. Until the seller answers with a final bill, the buyer's cap stays held until the Tab expires, after which anyone may end the Tab on chain.
+
+Bills the seller sends during the Tab's life (as work is delivered, at each response's end, or before delivering a large voucher) never end the Tab. Only the final bill does: on the buyer's close request, or when the seller itself decides to end the Tab.
 
 When the on-chain buyer close (lane 6's `request_tab_close`) lands before mainnet, `close()` also sends it, so a seller that ignores the header can't hold the Tab open.

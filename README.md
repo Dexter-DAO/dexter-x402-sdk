@@ -95,8 +95,8 @@ Selling on Tabs takes one setup on the Dexter Account: the seller's owner approv
 The seller middleware then checks each voucher against its Tab on chain before admitting paid work, and bills accepted vouchers with the billing key:
 
 - before the route runs, when a voucher would leave `billBeforeDeliveryAtomic` (default 0.10 USDC) or more unbilled; if that bill fails, the request is refused and nothing is delivered;
-- as work is delivered, when the unbilled amount reaches `lockCadence.thresholdAtomic`;
-- with the final bill when the Tab is closed (`lockCadence.onClose`, on by default; it means the buyer's close request, not a response ending).
+- as work is delivered and again when each response ends, when the unbilled amount reaches `lockCadence.thresholdAtomic`; these bills never end the Tab;
+- with the final bill, which ends the Tab, when the buyer asks to close. The buyer's close request is always answered this way. `lockCadence.onClose` means "when the Tab is closed": it governs only a final bill the seller's own code starts, and x402 has no seller-initiated end call yet.
 
 The Tab's own tail, when it has one, caps both triggers. A voucher from a stopped key, or past the last moment it can be billed, is refused. After the final bill, once the Tab's bills are collected, the middleware sends the closes with the seller's fee payer, so the deposits the seller put up come back; a keeper is only the backstop.
 

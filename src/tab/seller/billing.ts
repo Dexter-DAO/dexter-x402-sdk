@@ -3,9 +3,10 @@
  *
  * The buyer is offline; its latest voucher is already signed and durably
  * stored in the ChannelLedger (`entry.lastVoucher`). When the delivered
- * amount not yet billed reaches the threshold, before delivering against a
- * large unbilled voucher, at once when the Tab's voucher key is stopping, and
- * for the final bill when the Tab is closed, the middleware prepares
+ * amount not yet billed reaches the threshold (as work is delivered, and again
+ * when each response ends), before delivering against a large unbilled
+ * voucher, at once when the Tab's voucher key is stopping, and for the final
+ * bill when the buyer closes the Tab, the middleware prepares
  * `bill_tally` with the kit (`prepareBillTab`), signed by the seller's own
  * billing key, and lands it with the seller's sender. No facilitator takes
  * part.
@@ -45,7 +46,7 @@ export interface BillResult {
   error?: string;
 }
 
-/** Resolved cadence (thresholdAtomic and onClose are concrete here). */
+/** Resolved cadence (thresholdAtomic and onClose are concrete here). Only the final bill ends a Tab. */
 export interface BillingCadence {
   thresholdAtomic: string;
   onClose: boolean;
@@ -59,7 +60,7 @@ export interface BillingContext {
   feePayer: TabSigner;
 }
 
-export type BillReason = 'threshold' | 'before-delivery' | 'key-stopping' | 'final';
+export type BillReason = 'threshold' | 'response-end' | 'before-delivery' | 'key-stopping' | 'final';
 
 function shortChannel(channelId: string): string {
   return `${channelId.slice(0, 12)}…`;
@@ -74,7 +75,7 @@ function logOutcome(channelId: string, voucher: SignedVoucher, reason: BillReaso
   if (!result.error) return; // normal no-op: nothing new to bill
   console.error(
     `[tab/seller] bill FAILED ${where}: ${result.error} (best-effort: not billed yet, ` +
-      'retries at the next threshold, or refuses the request when billing before delivery)',
+      'retries at the next threshold or response end, or refuses the request when billing before delivery)',
   );
 }
 
@@ -156,13 +157,14 @@ export async function maybeBillTab(
   channelId: string,
   context: BillingContext,
   cadence: BillingCadence,
+  reason: 'threshold' | 'response-end' = 'threshold',
 ): Promise<BillResult> {
   const delivered = BigInt(entry.deliveredCumulativeAtomic);
   const lastBilled = BigInt(entry.lastCrystallizedCumulativeAtomic ?? '0');
   if (delivered - lastBilled < BigInt(cadence.thresholdAtomic)) {
     return { billed: false };
   }
-  const result = await billTabNow(entry, channelId, context, 'threshold');
+  const result = await billTabNow(entry, channelId, context, reason);
   if (result.billed && result.billedCumulativeAtomic !== undefined) {
     entry.lastCrystallizedCumulativeAtomic = result.billedCumulativeAtomic;
   }
