@@ -2,16 +2,14 @@
 /**
  * payUrlWithTab — pay a URL through a tab with zero seller knowledge.
  * Covers: happy path, free URL, budget_exceeded (pre-chain), tab reuse,
- * post-open payment failure, onLiveSession passthrough, and no tab offered.
+ * post-open payment failure, the 402's offer and funding reaching the commit,
+ * and no tab offered.
  */
-import { describe, it, expect, vi, afterEach } from 'vitest';
-import { PublicKey } from '@solana/web3.js';
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import { payUrlWithTab } from '../pay-url';
 import { openTab } from '../tab';
-import type { Tab, VaultAdapter } from '../types';
-import { sessionRegisterMessage } from '../messages';
-import { DEXTER_VAULT_PROGRAM_ID } from '../instructions';
-import { finalizedReservationReceipt } from './reservation-fixture';
+import type { Tab } from '../types';
+import { createFakeKit, fakeSigner, randomAddress, uninstallFakeKit, type FakeKit } from './fake-account-tabs';
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────
 
@@ -19,16 +17,6 @@ const SELLER = 'GmaDrppjnZBxjBVgxiZJWFY7tXJVHTYUBVoBtmofpNNw';
 const CAIP2 = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
 const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
 const URL = 'http://s/paid';
-
-/** Extract a URL string from the heterogeneous fetch `input` argument. */
-function inputToUrl(input: string | URL | Request): string {
-  if (typeof input === 'string') return input;
-  // Both URL (.href) and Request (.url) expose their string representation here.
-  const asAny = input as unknown as Record<string, unknown>;
-  if (typeof asAny['href'] === 'string') return asAny['href'] as string;
-  if (typeof asAny['url'] === 'string') return asAny['url'] as string;
-  return String(input);
-}
 
 /** Encode a v2 payment-required header (resolve.test.ts idiom). */
 function encode(obj: unknown): string {
@@ -56,65 +44,38 @@ const tabAccept = {
   asset: USDC,
   payTo: SELLER,
   maxTimeoutSeconds: 60,
+  extra: { offer: '' },
 };
 
-/** A minimal fake VaultAdapter (same pattern as tab-negotiation.test.ts). */
-const fakeAdapter: VaultAdapter = {
-  network: 'solana:mainnet',
-  swigAddress: SELLER,
-  vaultPda: SELLER,
-  sessionVoucherVersion: 2,
-  authorizeSession: async scope => {
-    const publicKey = new Uint8Array(32).fill(1);
-    return {
-      publicKey,
-      privateKey: new Uint8Array(64).fill(9),
-      scope,
-      registration: sessionRegisterMessage({
-        programId: DEXTER_VAULT_PROGRAM_ID,
-        vaultPda: new PublicKey(SELLER),
-        sessionPubkey: publicKey,
-        maxAmount: BigInt(scope.maxAmountAtomic),
-        expiresAt: BigInt(scope.expiresAtUnix),
-        allowedCounterparty: new PublicKey(scope.allowedCounterparty),
-        nonce: 0x8000_0007,
-        maxRevolvingCapacity: BigInt(scope.revolvingCapacityAtomic!),
-      }),
-    };
-  },
-  signWithSession: async (session, payload) => ({
-    payload: {
-      ...payload,
-      sequenceNumber: (payload.sequenceNumber | 0x8000_0000) >>> 0,
-    },
-    sessionPublicKey: session.publicKey,
-    sessionRegistration: session.registration,
-    sessionSignature: new Uint8Array(64).fill(3),
-  }),
-  signOpenTab: async () => new Uint8Array(0),
-  signCloseTab: async () => new Uint8Array(0),
-  verifyFinalVoucherV2Reservation: async () => undefined,
-};
+let fake: FakeKit;
+let SELLER_OFFER: string;
+let account: { principal: string; operator: string; mandate: string; operatorKey: ReturnType<typeof fakeSigner> };
 
-const reserveFinalVoucherV2 = async (
-  input: Parameters<NonNullable<import('../types').OpenTabOptions['reserveFinalVoucherV2']>>[0],
-) => finalizedReservationReceipt(input);
+beforeEach(() => {
+  fake = createFakeKit();
+  fake.install();
+  SELLER_OFFER = fake.addOffer(SELLER);
+  tabAccept.extra.offer = SELLER_OFFER;
+  account = { principal: randomAddress(), operator: randomAddress(), mandate: randomAddress(), operatorKey: fakeSigner() };
+});
 
-/** Build an open V2 tab for the tab-reuse test. */
+const buyer = () => ({ account, rpc: {}, send: fake.send });
+
+/** Build an open tab for the tab-reuse test. */
 async function buildOpenTab(): Promise<Tab> {
-  const tab = await openTab({
-    vault: fakeAdapter,
+  return openTab({
+    ...buyer(),
     network: 'solana:mainnet',
     seller: SELLER,
+    offer: SELLER_OFFER,
     perUnitCap: '0.02',
     totalCap: '0.02',
-    reserveFinalVoucherV2,
   });
-  return tab;
 }
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  uninstallFakeKit();
 });
 
 // ── Tests ──────────────────────────────────────────────────────────────────────
@@ -148,10 +109,9 @@ describe('payUrlWithTab', () => {
       URL,
       { method: 'GET' },
       {
-        vault: fakeAdapter,
+        ...buyer(),
         perUnitCap: '0.02',
         totalCap: '0.02',
-        reserveFinalVoucherV2,
       },
     );
 
@@ -168,23 +128,16 @@ describe('payUrlWithTab', () => {
     const decoded = JSON.parse(
       Buffer.from(voucherHeaders[0], 'base64').toString('utf8'),
     );
-    expect(decoded.payload).toBeDefined();
-    expect(decoded.sessionPublicKey).toBeDefined();
-    expect(decoded.reservationReceipt).toMatchObject({
-      contract: 'dexter-native-tab-open-receipt/v1',
-      transaction: '5'.repeat(88),
-      commitment: 'confirmed',
-      buyerSwigAddress: SELLER,
-      vaultPda: SELLER,
-      seller: SELLER,
-      channelId: decoded.payload.channelId,
-      sessionPublicKey: decoded.sessionPublicKey,
-      cumulativeAmountAtomic: decoded.payload.cumulativeAmount,
-      sequenceNumber: decoded.payload.sequenceNumber,
-      reservationAmountAtomic: decoded.payload.cumulativeAmount,
-      currentOutstandingAfterAtomic: decoded.payload.cumulativeAmount,
+    expect(decoded.payload).toMatchObject({
+      channelId: tab!.channelId,
+      cumulativeAmount: '10000',
+      sequenceNumber: 1,
+      quantities: ['10000'],
     });
-    expect(decoded.reservationReceipt.voucherDigest).toMatch(/^[0-9a-f]{64}$/);
+    expect(decoded.voucherKey).toBe(Buffer.from(account.operatorKey.publicKey).toString('hex'));
+    expect(decoded.reservationReceipt).toBeUndefined();
+    // One commit landed through the buyer's sender; no facilitator was called.
+    expect(fake.sent).toEqual([{ purpose: 'open-tab', kinds: ['open'] }]);
   });
 
   it('2. free URL — 200 with no payment challenge returns paid:false, tab null', async () => {
@@ -197,10 +150,9 @@ describe('payUrlWithTab', () => {
       URL,
       { method: 'GET' },
       {
-        vault: fakeAdapter,
+        ...buyer(),
         perUnitCap: '0.02',
         totalCap: '0.02',
-        reserveFinalVoucherV2,
       },
     );
 
@@ -215,7 +167,7 @@ describe('payUrlWithTab', () => {
     }
   });
 
-  it('3. quote above perUnitCap refused BEFORE any chain action — no /tab/open fetch', async () => {
+  it('3. quote above perUnitCap refused BEFORE any chain action', async () => {
     // Challenge quotes 30000 atomic ($0.03); perUnitCap is $0.02 (20000 atomic)
     const bigAccept = { ...tabAccept, maxAmountRequired: '30000' };
 
@@ -226,10 +178,9 @@ describe('payUrlWithTab', () => {
       URL,
       { method: 'GET' },
       {
-        vault: fakeAdapter,
+        ...buyer(),
         perUnitCap: '0.02',   // 20000 atomic
         totalCap: '0.02',
-        reserveFinalVoucherV2,
       },
     );
 
@@ -238,15 +189,14 @@ describe('payUrlWithTab', () => {
     expect(result.reason).toBe('budget_exceeded');
     expect(tab).toBeNull();
 
-    // CRITICAL: no /tab/open call was made.
-    const callUrls = (fetchMock.mock.calls as unknown as Array<[string | URL | Request, ...unknown[]]>)
-      .map(([input]) => inputToUrl(input));
-    expect(callUrls.some(u => u.includes('/tab/open'))).toBe(false);
+    // CRITICAL: nothing was prepared or sent on chain.
+    expect(fake.calls.some((c) => c.method === 'prepareOpenTab')).toBe(false);
+    expect(fake.sent).toHaveLength(0);
     // Only the one resolve probe was sent.
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it('4. tab reuse — existing open tab is reused; no /tab/open POST for second call', async () => {
+  it('4. tab reuse — existing open tab is reused; no second commit', async () => {
     // Seed: build a real open tab.
     const seededTab = await buildOpenTab();
     const tabs = new Map<string, Tab>();
@@ -274,11 +224,10 @@ describe('payUrlWithTab', () => {
       URL,
       { method: 'GET' },
       {
-        vault: fakeAdapter,
+        ...buyer(),
         perUnitCap: '0.02',
         totalCap: '0.02',
         tabs,
-        reserveFinalVoucherV2,
       },
     );
 
@@ -286,6 +235,7 @@ describe('payUrlWithTab', () => {
 
     // The returned tab is the SAME object as the seeded one.
     expect(tab).toBe(seededTab);
+    expect(fake.sent.filter((t) => t.purpose === 'open-tab')).toHaveLength(1);
   });
 
   it('6. payment fails AFTER the tab opened — tab is non-null so the caller can close it', async () => {
@@ -307,10 +257,9 @@ describe('payUrlWithTab', () => {
       URL,
       { method: 'GET' },
       {
-        vault: fakeAdapter,
+        ...buyer(),
         perUnitCap: '0.02',
         totalCap: '0.02',
-        reserveFinalVoucherV2,
       },
     );
 
@@ -322,20 +271,7 @@ describe('payUrlWithTab', () => {
     expect(tab!.state.isOpen).toBe(true);
   });
 
-  it('7. onLiveSession passes through openTab to the adapter (K-T4e replace acknowledgement)', async () => {
-    // MINOR-1 regression guard: payUrlWithTab used to have NO passthrough,
-    // so this call site could never acknowledge a live-session replace.
-    const authorizeOpts: unknown[] = [];
-    const capturingAdapter: VaultAdapter = {
-      ...fakeAdapter,
-      authorizeSession: async (scope, opts) => {
-        authorizeOpts.push(opts);
-        return fakeAdapter.authorizeSession(scope, opts);
-      },
-    };
-
-    // Same script as the happy path: probe → 402, probe → 402,
-    // voucher request → 200.
+  it('7. the offer from the 402 and the funding choice reach the commit', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
@@ -346,21 +282,17 @@ describe('payUrlWithTab', () => {
         return makeChallenge402([tabAccept]);
       }),
     );
-
-    const { result } = await payUrlWithTab(
-      URL,
-      { method: 'GET' },
-      {
-        vault: capturingAdapter,
-        perUnitCap: '0.02',
-        totalCap: '0.02',
-        onLiveSession: 'replace',
-        reserveFinalVoucherV2,
-      },
-    );
-
+    const lender = { line: 'acme-credit' };
+    const { result } = await payUrlWithTab(URL, { method: 'GET' }, {
+      ...buyer(),
+      perUnitCap: '0.02',
+      totalCap: '0.02',
+      funding: { lender },
+    });
     expect(result.ok).toBe(true);
-    expect(authorizeOpts).toEqual([{ onLiveSession: 'replace' }]);
+    const commit = fake.calls.find((c) => c.method === 'prepareOpenTab')!.input as any;
+    expect(commit.offer).toBe(SELLER_OFFER);
+    expect(commit.funding).toEqual({ lender });
   });
 
   it('5. no tab offered — only exact scheme → reason no_payment_options, tab null', async () => {
@@ -382,10 +314,9 @@ describe('payUrlWithTab', () => {
       URL,
       { method: 'GET' },
       {
-        vault: fakeAdapter,
+        ...buyer(),
         perUnitCap: '0.02',
         totalCap: '0.02',
-        reserveFinalVoucherV2,
       },
     );
 
