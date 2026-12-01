@@ -313,8 +313,13 @@ describe('close()', () => {
     expect(fake.calls.some((c) => c.method === 'prepareEndTab')).toBe(false);
   });
 
-  it('nothing signed, seller with the seller\'s end: close() names the Tab and succeeds', async () => {
-    const tab = await openTab(options({ closeUrl: 'https://seller.example/paid' }));
+  it('nothing signed, seller with the seller\'s end: close() names the Tab, signs with the operator key, and succeeds', async () => {
+    uninstallFakeKit();
+    fake = createFakeKit({ closeRequests: true });
+    fake.install();
+    offer = fake.addOffer(seller);
+    const opts = options({ closeUrl: 'https://seller.example/paid' });
+    const tab = await openTab(opts);
     const requests: Headers[] = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
       requests.push(new Headers(init?.headers));
@@ -324,11 +329,31 @@ describe('close()', () => {
     expect(requests[0].get(TAB_CLOSE_HEADER)).toBe(TAB_CLOSE_REQUEST);
     expect(requests[0].get('x-tab-channel')).toBe(tab.channelId);
     expect(requests[0].get('x-tab-voucher')).toBeNull();
+    // Ruling 9: the operator key signs (tag, CAIP-2 network, Tab address); the seller's kit verifies it.
+    const signature = new Uint8Array(Buffer.from(requests[0].get('x-tab-close-signature')!, 'base64'));
+    expect(signature).toHaveLength(64);
+    const state = (await fake.kit.readTab({}, tab.channelId))!;
+    await expect(fake.kit.verifyTabCloseRequest!(state, { network: 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp', signature })).resolves.toBeUndefined();
+    expect((fake.calls.find((c) => c.method === 'signTabCloseRequest')!.input as any).signer).toBe(opts.account.operatorKey);
     expect(result).toEqual({ settledAmount: '0', settleTx: 'sig-seller-end', endedBy: 'seller-closed' });
     expect(tab.state.isOpen).toBe(false);
   });
 
+  it('nothing signed, a kit that cannot sign a close request: close() defers and says why, nothing sent', async () => {
+    const tab = await openTab(options({ closeUrl: 'https://seller.example/paid' }));
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    const error = await tab.close().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TabCloseDeferredError);
+    expect((error as Error).message).toMatch(/cannot sign a close request yet/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
   it('nothing signed, seller on today\'s kit: nothing_to_bill defers to expiry and says why', async () => {
+    uninstallFakeKit();
+    fake = createFakeKit({ closeRequests: true });
+    fake.install();
+    offer = fake.addOffer(seller);
     const tab = await openTab(options({ closeUrl: 'https://seller.example/paid' }));
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ closed: false, reason: 'nothing_to_bill' }), { status: 200 })));
     const error = await tab.close().catch((e: unknown) => e);

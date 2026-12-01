@@ -47,7 +47,8 @@ import {
   type ChannelLease,
 } from './channel-ledger';
 import { atomicToHuman, humanToAtomic } from '../amounts';
-import { TAB_CHANNEL_HEADER, TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST } from '../tab';
+import { TAB_CHANNEL_HEADER, TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST, TAB_CLOSE_SIGNATURE_HEADER } from '../tab';
+import { tabNetworkCaip2 } from '../network';
 import {
   addressBytes,
   kitRefusalCode,
@@ -428,6 +429,56 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
   };
 
   /**
+   * Check a voucherless close request's signature (ruling 9). Returns the
+   * refusal to answer with, or null when the request may proceed. A kit that
+   * can end the Tab but cannot verify the signature refuses: an unverified
+   * request must never end a Tab. A kit with neither only answers
+   * `nothing_to_bill`, which changes nothing, so the signature need only be
+   * present and well formed there.
+   */
+  const checkCloseSignature = async (
+    kit: TabsKit,
+    state: AccountTabState,
+    header: unknown,
+  ): Promise<{ status: number; body: Record<string, unknown> } | null> => {
+    const invalid = (detail: string, code?: string) => ({
+      status: 401,
+      body: { error: 'close_signature_invalid', ...(code ? { code } : {}), detail },
+    });
+    let signature: Uint8Array | null = null;
+    if (typeof header === 'string' && /^[A-Za-z0-9+/]+={0,2}$/.test(header)) {
+      const bytes = new Uint8Array(Buffer.from(header, 'base64'));
+      if (bytes.length === 64) signature = bytes;
+    }
+    if (!signature) {
+      return invalid(
+        `a close request without a voucher must carry ${TAB_CLOSE_SIGNATURE_HEADER}: the Tab operator's ` +
+          'signature (64 bytes, base64) over the tag, the network and the Tab\'s address',
+      );
+    }
+    if (kit.verifyTabCloseRequest) {
+      try {
+        await kit.verifyTabCloseRequest(state, { network: tabNetworkCaip2(config.network), signature });
+      } catch (error) {
+        const code = kitRefusalCode(error);
+        if (code === undefined) throw error;
+        return invalid(`the close request's signature is not the Tab operator's for this Tab and network: ${code}`, code);
+      }
+      return null;
+    }
+    if (kit.prepareEndTabBySeller) {
+      return {
+        status: 501,
+        body: {
+          error: 'close_signature_unverifiable',
+          detail: 'this seller\'s kit can end a Tab but cannot verify a close request yet (verifyTabCloseRequest)',
+        },
+      };
+    }
+    return null;
+  };
+
+  /**
    * Once a Tab is `settled` (ended, collected, nothing owed, no hold in
    * force), send its closes. They create nothing: every deposit returns to
    * the payer recorded for it, and the seller's fee payer pays only the
@@ -520,6 +571,14 @@ export function tabMiddleware(config: TabMiddlewareConfig): RequestHandler {
         const kit = await loadAccountTabs();
         const state = await readSellersTab(kit, config, seller, named);
         assertResponseOpen();
+        // Ruling 9: the request must be signed by the Tab operator's current
+        // key (state.operator, not the voucher key) over the tag, the network
+        // and the Tab's address. Verified before anything can end the Tab.
+        const refusal = await checkCloseSignature(kit, state, req.headers[TAB_CLOSE_SIGNATURE_HEADER]);
+        if (refusal) {
+          res.status(refusal.status).json(refusal.body);
+          return;
+        }
         await handleCloseRequest(kit, state, null, named, res);
         return;
       }

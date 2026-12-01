@@ -12,7 +12,16 @@ import { InMemoryChannelLedger } from '../channel-ledger';
 import { humanToAtomic, voucherToHeader, TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST } from '../../tab';
 import { setAccountTabsKitForTests, AccountTabsUnavailableError } from '../../account-tabs';
 import { resolveTabOffer } from '../../resolve';
-import { uninstallFakeKit } from '../../__tests__/fake-account-tabs';
+import nacl from 'tweetnacl';
+import { closeRequestMessage, fakeSigner, uninstallFakeKit, type FakeSigner } from '../../__tests__/fake-account-tabs';
+
+const CAIP2 = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
+
+/** The headers of a voucherless close request, signed by `signer` over (tag, network, Tab). */
+function signedClose(tab: string, signer: FakeSigner, network = CAIP2): Record<string, string> {
+  const signature = nacl.sign.detached(closeRequestMessage(network, tab), signer.secretKey);
+  return { 'x-tab-channel': tab, 'x-tab-close-signature': Buffer.from(signature).toString('base64') };
+}
 import { fakeReqRes, settle, sellerWorld } from './seller-harness';
 
 afterEach(() => {
@@ -527,16 +536,70 @@ describe('tabMiddleware on an Account Tab', () => {
       expect(res.body).toEqual({ closed: true, settleTx: '', settledAmountAtomic: '0' });
     });
 
-    it('a buyer that signed nothing closes an unused Tab by naming it in x-tab-channel', async () => {
-      const world = sellerWorld({ kit: { sellerEnd: true } });
-      const res = await closeWith(world, { 'x-tab-channel': world.tab });
+    it('ruling 9: a close request signed by the Tab operator ends an unused Tab', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true, closeRequests: true } });
+      const res = await closeWith(world, signedClose(world.tab, world.buyer));
       expect(res.body).toMatchObject({ closed: true, settledAmountAtomic: '0' });
       expect(world.fake.sent).toEqual([{ purpose: 'seller-end', kinds: ['seller-end'] }]);
+      const verify = world.fake.calls.find((c) => c.method === 'verifyTabCloseRequest')!.input as any;
+      expect(verify.network).toBe(CAIP2); // the CAIP-2 string the payment names
+      // Verified before the seller's end was prepared.
+      const order = world.fake.calls.map((c) => c.method);
+      expect(order.indexOf('verifyTabCloseRequest')).toBeLessThan(order.indexOf('prepareEndTabBySeller'));
     });
 
-    it('a used Tab is not ended on an unsigned request: 409 voucher_required', async () => {
-      const world = sellerWorld({ kit: { sellerEnd: true }, frontier: { price: 5_000n, sequenceNumber: 1 } });
+    it('a voucherless close request without a signature: 401 close_signature_invalid, nothing ends', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true, closeRequests: true } });
       const res = await closeWith(world, { 'x-tab-channel': world.tab });
+      expect(res.statusCode).toBe(401);
+      expect(res.body.error).toBe('close_signature_invalid');
+      expect(world.fake.calls.some((c) => c.method === 'prepareEndTabBySeller')).toBe(false);
+      expect(world.fake.tabs.get(world.tab)!.isOpen).toBe(true);
+    });
+
+    it('an invalid signature: 401 close_signature_invalid with the kit\'s code', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true, closeRequests: true } });
+      const res = await closeWith(world, {
+        'x-tab-channel': world.tab,
+        'x-tab-close-signature': Buffer.from(new Uint8Array(64).fill(7)).toString('base64'),
+      });
+      expect(res.statusCode).toBe(401);
+      expect(res.body).toMatchObject({ error: 'close_signature_invalid', code: 'TAB_CLOSE_REQUEST_SIGNATURE' });
+      expect(world.fake.sent).toHaveLength(0);
+    });
+
+    it('a signature over another network: 401, the request cannot be replayed across networks', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true, closeRequests: true } });
+      const res = await closeWith(world, signedClose(world.tab, world.buyer, 'solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1'));
+      expect(res.statusCode).toBe(401);
+      expect(res.body.error).toBe('close_signature_invalid');
+      expect(world.fake.sent).toHaveLength(0);
+    });
+
+    it('a meter-counted Tab: the voucher key\'s signature is refused, the operator\'s is accepted', async () => {
+      const operator = fakeSigner();
+      const world = sellerWorld({ kit: { sellerEnd: true, closeRequests: true }, operator });
+      expect(world.fake.tabs.get(world.tab)!.operator).not.toBe(world.fake.tabs.get(world.tab)!.voucherKey);
+      const byVoucherKey = await closeWith(world, signedClose(world.tab, world.buyer));
+      expect(byVoucherKey.statusCode).toBe(401);
+      expect(world.fake.tabs.get(world.tab)!.isOpen).toBe(true);
+      const byOperator = await closeWith(world, signedClose(world.tab, operator));
+      expect(byOperator.statusCode).toBe(200);
+      expect(byOperator.body.closed).toBe(true);
+      expect(world.fake.tabs.get(world.tab)!.isOpen).toBe(false);
+    });
+
+    it('a kit that can end a Tab but not verify a close request refuses: 501, nothing ends', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true } });
+      const res = await closeWith(world, signedClose(world.tab, world.buyer));
+      expect(res.statusCode).toBe(501);
+      expect(res.body.error).toBe('close_signature_unverifiable');
+      expect(world.fake.sent).toHaveLength(0);
+    });
+
+    it('a used Tab, even with a valid signature: 409 voucher_required (the signed voucher is the close)', async () => {
+      const world = sellerWorld({ kit: { sellerEnd: true, closeRequests: true }, frontier: { price: 5_000n, sequenceNumber: 1 } });
+      const res = await closeWith(world, signedClose(world.tab, world.buyer));
       expect(res.statusCode).toBe(409);
       expect(res.body.error).toBe('voucher_required');
       expect(world.fake.sent).toHaveLength(0);
@@ -555,18 +618,18 @@ describe('tabMiddleware on an Account Tab', () => {
     );
 
     it('a send that fails after the end landed is settled by preparing again (\'ended\')', async () => {
-      const world = sellerWorld({ kit: { sellerEnd: true } });
+      const world = sellerWorld({ kit: { sellerEnd: true, closeRequests: true } });
       world.fake.sendRefusals.push({ code: 'TAB_SEND_EXPIRED', landed: true });
-      const res = await closeWith(world, { 'x-tab-channel': world.tab });
+      const res = await closeWith(world, signedClose(world.tab, world.buyer));
       expect(res.statusCode).toBe(200);
       expect(res.body).toMatchObject({ closed: true, settleTx: '' });
       expect(world.fake.calls.filter((c) => c.method === 'prepareEndTabBySeller')).toHaveLength(2);
     });
 
     it('a send that fails without landing answers 502 seller_end_failed with the code', async () => {
-      const world = sellerWorld({ kit: { sellerEnd: true } });
+      const world = sellerWorld({ kit: { sellerEnd: true, closeRequests: true } });
       world.fake.sendRefusals.push({ code: 'TAB_SEND_REFUSED', landed: false });
-      const res = await closeWith(world, { 'x-tab-channel': world.tab });
+      const res = await closeWith(world, signedClose(world.tab, world.buyer));
       expect(res.statusCode).toBe(502);
       expect(res.body).toMatchObject({ error: 'seller_end_failed', code: 'TAB_SEND_REFUSED' });
       expect(world.fake.tabs.get(world.tab)!.isOpen).toBe(true);
@@ -576,7 +639,7 @@ describe('tabMiddleware on an Account Tab', () => {
   describe('close request with today\'s kit (no prepareEndTabBySeller)', () => {
     it('a buyer that signed nothing gets nothing_to_bill: the Tab ends at expiry', async () => {
       const world = sellerWorld();
-      const close = fakeReqRes({ 'x-tab-channel': world.tab, [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
+      const close = fakeReqRes({ ...signedClose(world.tab, world.buyer), [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST });
       await world.middleware()(close.req, close.res, vi.fn());
       expect(close.res.statusCode).toBe(200);
       expect(close.res.body).toMatchObject({ closed: false, reason: 'nothing_to_bill' });

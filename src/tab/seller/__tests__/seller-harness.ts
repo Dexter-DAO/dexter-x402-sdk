@@ -36,7 +36,14 @@ export interface SellerWorld {
 }
 
 export function sellerWorld(
-  options: { frontier?: { price: bigint; sequenceNumber: number }; cap?: bigint; tail?: bigint; kit?: Parameters<typeof createFakeKit>[0] } = {},
+  options: {
+    frontier?: { price: bigint; sequenceNumber: number };
+    cap?: bigint;
+    tail?: bigint;
+    kit?: Parameters<typeof createFakeKit>[0];
+    /** A meter- or witness-counted Tab: an operator key other than the voucher key. */
+    operator?: FakeSigner;
+  } = {},
 ): SellerWorld {
   const fake = createFakeKit(options.kit);
   fake.install();
@@ -53,6 +60,7 @@ export function sellerWorld(
     // A wide tail by default, as with the buyer-close programs; today's
     // programs admit only tail 0, which the tail tests set explicitly.
     tail: options.tail ?? WIDE_TAIL,
+    ...(options.operator ? { operator: options.operator.address } : {}),
     ...(options.frontier ? { frontier: options.frontier } : {}),
   });
   const sign = async (cumulative: bigint | number, sequence: number, onTab = tab) =>

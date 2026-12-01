@@ -47,13 +47,24 @@ The signature is the voucher key's Ed25519 signature over the program's tally di
 
 ## The close request
 
-The buyer asks the seller to close the Tab with a request to any URL behind the seller's middleware. It carries the buyer's last voucher, or, when the buyer signed none, the Tab's address:
+The buyer asks the seller to close the Tab with a request to any URL behind the seller's middleware. It carries the buyer's last voucher:
 
 ```
 POST <a URL behind the seller's tab middleware>
-x-tab-voucher: <the last voucher>          (or  x-tab-channel: <the Tab's address>)
+x-tab-voucher: <the last voucher>
 x-tab-close: final-bill
 ```
+
+When the buyer signed no voucher, the request names the Tab and is signed instead (CREDIT SEAT 2, ruling 9):
+
+```
+POST <a URL behind the seller's tab middleware>
+x-tab-channel: <the Tab's address>
+x-tab-close-signature: <base64 of the 64-byte signature>
+x-tab-close: final-bill
+```
+
+The signature is by the Tab operator's current key, the key the program accepts for the buyer's on-chain close request. That is the voucher key on an agent-counted Tab, but not on a Tab counted by a meter or a witness, where the voucher key is the counter's; the seller verifies against the operator's key (`TabState.operator`). The signed message is a tag, the network (the same CAIP-2 string the payment names) and the Tab's address, built with the kit's `signTabCloseRequest` and checked with `verifyTabCloseRequest`. It has no timestamp: a Tab's address is never reused, so a replay can only repeat the same request. A request with a missing or invalid signature answers `401` with `{ "error": "close_signature_invalid" }`, and nothing happens to the Tab.
 
 The seller does not run the route, and no seller setting turns the close request off. What it can do depends on its kit.
 
@@ -63,7 +74,7 @@ The seller does not run the route, and no seller setting turns the close request
 { "closed": true, "settleTx": "<the last transaction's signature>", "settledAmountAtomic": "<what the Tab's bills captured>" }
 ```
 
-`settleTx` is empty when the Tab had already ended and there was nothing to send. A request without a voucher carries no buyer signature, so the seller honours it only for a Tab with nothing billed and no voucher held; otherwise it answers `409` with `{ "error": "voucher_required" }`. A refusal from the kit answers `502` with `{ "error": "seller_end_refused", "code": "TAB_NOT_RUNNING_TAB" | "TAB_NOT_THIS_SELLER" | "TAB_BILLING_KEY_REQUIRED" }`, and an end that did not land answers `502` with `{ "error": "seller_end_failed" }`.
+`settleTx` is empty when the Tab had already ended and there was nothing to send. A signed request without a voucher ends only a Tab with nothing billed and no voucher held; for any other Tab the buyer's signed voucher is the close, and the seller answers `409` with `{ "error": "voucher_required" }`. A refusal from the kit answers `502` with `{ "error": "seller_end_refused", "code": "TAB_NOT_RUNNING_TAB" | "TAB_NOT_THIS_SELLER" | "TAB_BILLING_KEY_REQUIRED" }`, and an end that did not land answers `502` with `{ "error": "seller_end_failed" }`.
 
 **Without it** (today's kit). The seller can only send a final bill, and the program refuses a final bill that is not forward of the Tab's billed frontier or does not move its price. With a voucher past the frontier, it sends the final bill, which ends the Tab, and answers `{ "closed": true, "settleTx", "settledAmountAtomic" }` as above. With nothing unbilled (or nothing signed), it sends no bill and answers:
 

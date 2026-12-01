@@ -34,7 +34,9 @@ Not for publish: waits on `@dexterai/account/tabs` and its public availability.
   `402 voucher_unbillable`. A close request is answered by the seller's end (`prepareEndTabBySeller`, ruling 8)
   when the loaded kit exports it: it bills anything unbilled first, then ends the Tab. On a kit without it, a
   close request with nothing unbilled gets no bill and the answer `{ closed: false, reason: 'nothing_to_bill',
-  endsAt }`. A buyer that signed nothing names its Tab in `x-tab-channel`. Once an ended Tab is `settled`, the middleware sends
+  endsAt }`. A buyer that signed nothing names its Tab in `x-tab-channel` and signs the
+  request with the Tab operator's key (`x-tab-close-signature`, ruling 9); a missing or invalid signature
+  answers `401 close_signature_invalid`. Once an ended Tab is `settled`, the middleware sends
   its closes (no payer; the seller's fee payer pays only the fee).
   `SellerTab.voucherKey` (an address), `voucherKeyStatus` and `billableUntil` are new; `sessionPublicKey` is a
   deprecated alias returning the voucher key's bytes. A stopped voucher key, one past `billableUntil`, or a

@@ -43,6 +43,7 @@ import {
 } from './account-tabs';
 import { atomicToHuman, humanToAtomic } from './amounts';
 import { serializeSignedVoucher } from './voucher-codec';
+import { tabNetworkCaip2 } from './network';
 
 export { atomicToHuman, humanToAtomic } from './amounts';
 
@@ -65,6 +66,15 @@ export const TAB_CLOSE_REQUEST = 'final-bill';
  * none). The value is the Tab's address.
  */
 export const TAB_CHANNEL_HEADER = 'x-tab-channel';
+
+/**
+ * Carries the Tab operator's signature (base64, 64 bytes) on a close request
+ * that names its Tab in `x-tab-channel` (CREDIT SEAT 2, ruling 9). The
+ * signed message is a tag, the network and the Tab's address, with no
+ * timestamp: a Tab's address is never reused, so a replay only repeats the
+ * same request.
+ */
+export const TAB_CLOSE_SIGNATURE_HEADER = 'x-tab-close-signature';
 
 // ── The Tab runtime ────────────────────────────────────────────────────
 
@@ -303,8 +313,9 @@ class TabImpl implements Tab {
    *    once `readTab` reports `endSendableAt` reached) and report what its
    *    bills captured.
    * 2. Otherwise POST a close request to the seller with `x-tab-close`,
-   *    carrying the last voucher (or, when none was signed, the Tab's address
-   *    in `x-tab-channel`). What the seller can do depends on its kit:
+   *    carrying the last voucher, or, when none was signed, the Tab's address
+   *    in `x-tab-channel` signed by the Tab operator's key in
+   *    `x-tab-close-signature` (ruling 9). What the seller can do depends on its kit:
    *    - with the seller's end (`prepareEndTabBySeller`, ruling 8) it bills
    *      anything unbilled first and ends the Tab, so close() succeeds even
    *      when nothing was signed or everything is already billed;
@@ -336,10 +347,28 @@ class TabImpl implements Tab {
           'no seller URL is known for this Tab; pass closeUrl to openTab',
         );
       }
+      // With no voucher signed, the close request is signed instead, by the
+      // Tab operator's key (ruling 9).
+      let closeSignature: Uint8Array | null = null;
+      if (!this.lastSignedVoucher) {
+        const kit = await loadAccountTabs();
+        if (!kit.signTabCloseRequest) {
+          throw new TabCloseDeferredError(
+            this.internals.expiresAtUnix,
+            'this Tab has signed no voucher, and the installed kit cannot sign a close request yet (signTabCloseRequest)',
+          );
+        }
+        closeSignature = await kit.signTabCloseRequest({
+          tab: this.channelId,
+          network: tabNetworkCaip2(this.network),
+          signer: this.internals.account.operatorKey,
+        });
+      }
       const result = await requestSellerClose(
         this.closeUrl,
         this.lastSignedVoucher,
         this.channelId,
+        closeSignature,
         this.internals.expiresAtUnix,
       );
       this.closed = true;
@@ -384,6 +413,7 @@ async function requestSellerClose(
   closeUrl: string,
   voucher: SignedVoucher | null,
   channelId: string,
+  closeSignature: Uint8Array | null,
   expiresAtUnix: number,
 ): Promise<TabCloseResult> {
   let response: Response;
@@ -392,7 +422,11 @@ async function requestSellerClose(
       method: 'POST',
       headers: voucher
         ? { [VOUCHER_HEADER]: voucherToHeader(voucher), [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST }
-        : { [TAB_CHANNEL_HEADER]: channelId, [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST },
+        : {
+            [TAB_CHANNEL_HEADER]: channelId,
+            [TAB_CLOSE_SIGNATURE_HEADER]: Buffer.from(closeSignature ?? new Uint8Array()).toString('base64'),
+            [TAB_CLOSE_HEADER]: TAB_CLOSE_REQUEST,
+          },
     });
   } catch (error) {
     throw new TabCloseDeferredError(expiresAtUnix, `close request failed: ${(error as Error)?.message ?? String(error)}`);

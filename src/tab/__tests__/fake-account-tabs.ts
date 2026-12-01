@@ -75,6 +75,13 @@ export interface FakeKitOptions {
    * `refuse`, it throws that coded refusal. Absent: today's kit, without it.
    */
   sellerEnd?: true | { refuse: 'TAB_NOT_RUNNING_TAB' | 'TAB_NOT_THIS_SELLER' | 'TAB_BILLING_KEY_REQUIRED' };
+  /** Export signTabCloseRequest / verifyTabCloseRequest (ruling 9), as a newer kit does. */
+  closeRequests?: boolean;
+}
+
+/** The stand-in close-request message: a tag, the network and the Tab's address (no timestamp). */
+export function closeRequestMessage(network: string, tab: string): Uint8Array {
+  return new TextEncoder().encode(`DEXTER:TAB-CLOSE-REQUEST:1|${network}|${tab}`);
 }
 
 export function createFakeKit(options: FakeKitOptions = {}) {
@@ -129,6 +136,8 @@ export function createFakeKit(options: FakeKitOptions = {}) {
     expiresAt: bigint;
     frontier: { price: bigint; sequenceNumber: bigint };
     tail?: bigint;
+    /** The operator's current key; the voucher key on an agent-counter Tab. */
+    operator?: string;
   }): AccountTabState {
     return {
       channelId: input.address,
@@ -149,7 +158,7 @@ export function createFakeKit(options: FakeKitOptions = {}) {
       endSendableAt: input.expiresAt + 1n,
       buyer: randomAddress(),
       permission: randomAddress(),
-      operator: randomAddress(),
+      operator: input.operator ?? input.voucherKey,
       order: 1n,
       openedAt: nowSec(),
       seller: input.seller,
@@ -182,6 +191,8 @@ export function createFakeKit(options: FakeKitOptions = {}) {
     lifeSeconds?: number;
     frontier?: { price: bigint; sequenceNumber: number };
     tail?: bigint;
+    /** A meter- or witness-counted Tab has an operator key other than its voucher key. */
+    operator?: string;
   }): string {
     const address = randomAddress();
     const frontier = input.frontier ?? { price: 0n, sequenceNumber: 0 };
@@ -194,6 +205,7 @@ export function createFakeKit(options: FakeKitOptions = {}) {
       expiresAt: nowSec() + BigInt(input.lifeSeconds ?? 3600),
       frontier: { price: frontier.price, sequenceNumber: BigInt(frontier.sequenceNumber) },
       ...(input.tail !== undefined ? { tail: input.tail } : {}),
+      ...(input.operator !== undefined ? { operator: input.operator } : {}),
     }));
     return address;
   }
@@ -377,6 +389,20 @@ export function createFakeKit(options: FakeKitOptions = {}) {
     },
 
   };
+
+  if (options.closeRequests) {
+    kit.signTabCloseRequest = async (input) => {
+      calls.push({ method: 'signTabCloseRequest', input });
+      return nacl.sign.detached(closeRequestMessage(input.network, input.tab), (input.signer as FakeSigner).secretKey);
+    };
+    kit.verifyTabCloseRequest = async (state, input) => {
+      calls.push({ method: 'verifyTabCloseRequest', input });
+      // Against the operator's key, never the voucher key.
+      if (!nacl.sign.detached.verify(closeRequestMessage(input.network, state.channelId), input.signature, bs58.decode(state.operator))) {
+        throw refusal('TAB_CLOSE_REQUEST_SIGNATURE');
+      }
+    };
+  }
 
   // A newer kit exports the seller's end; today's does not (feature detection).
   const sellerEnded = new Set<string>();

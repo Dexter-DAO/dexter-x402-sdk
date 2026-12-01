@@ -12,8 +12,10 @@
  * dexter-account `feat/kit-tabs-20261130` b648b7d0 (`tab-vouchers.ts`,
  * `tab-state.ts`, `tab-readers.ts`, `tab-bill.ts`, `tab-sender.ts`,
  * `tab-api.ts`, `tabs.ts`) and TABS-API.md. Every shape here matches that
- * source; anything assumed ahead of the kit would carry a `KIT-SHAPE:`
- * comment, and none does at b648b7d0. The real module loads lazily
+ * source, except what carries a `KIT-SHAPE:` comment: the close-request
+ * signing pair of ruling 9, whose signatures have not arrived yet. The
+ * seller's end (ruling 8) matches its exported types at wip/kit-tabs-seller
+ * f9f834b1. The real module loads lazily
  * behind {@link loadAccountTabs}, which also converts, in one place, between
  * the kit's bigint voucher and x402's wire voucher (decimal strings, hex).
  *
@@ -436,6 +438,32 @@ export interface AccountTabsKit {
    */
   prepareEndTabBySeller?(rpc: TabsRpc, input: PrepareEndTabBySellerInput): Promise<PreparedEndTabBySeller>;
   /**
+   * Sign the buyer's close request for a Tab it signed no voucher on (CREDIT
+   * SEAT 2, ruling 9). The signer is the Tab operator's current key, the key
+   * the program accepts for the buyer's on-chain close request; not the
+   * voucher key, which on a meter- or witness-counted Tab is the counter's.
+   * The message is a tag, the network (the CAIP-2 string the payment names)
+   * and the Tab's address, and nothing else. There is deliberately no
+   * timestamp and no freshness window: a Tab's address is never reused, so a
+   * replay can only repeat the buyer's own request. Nobody should add a
+   * freshness number.
+   *
+   * KIT-SHAPE: ACCOUNT PROGRAMS is adding it beside the voucher functions;
+   * the input names, the async return and the 64-byte signature are guesses
+   * until its signature arrives. Optional: x402 uses it only when the loaded
+   * module exports it.
+   */
+  signTabCloseRequest?(input: { tab: TabAddress; network: string; signer: TabSigner }): Promise<Uint8Array>;
+  /**
+   * Verify a close request against the Tab: the signature must be the Tab
+   * operator's current key (`state.operator`) over the tag, `network` and the
+   * Tab's address. Throws a coded refusal.
+   *
+   * KIT-SHAPE: the input names, the async return and the refusal shape are
+   * guesses until its signature arrives. Optional, feature-detected.
+   */
+  verifyTabCloseRequest?(state: AccountTabState, input: { network: string; signature: Uint8Array }): Promise<void>;
+  /**
    * The buyer's on-chain close request (`request_tab_close`). Declared for a
    * later kit version and UNUSED by x402: the instruction exists only on
    * `wip/buyer-close-20261130`, not on integration or any served validator.
@@ -566,7 +594,11 @@ export function addressBytes(address: TabAddress): Uint8Array {
  * The kit as x402 calls it: the same functions, with vouchers in x402's wire
  * form. The only place the two voucher forms meet.
  */
-export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVoucher' | 'verifyTabVoucher' | 'prepareBillTab' | 'prepareEndTabBySeller'> {
+export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVoucher' | 'verifyTabVoucher' | 'prepareBillTab' | 'prepareEndTabBySeller' | 'signTabCloseRequest' | 'verifyTabCloseRequest'> {
+  /** Present only when the loaded kit exports it (feature detection). */
+  signTabCloseRequest?(input: { tab: TabAddress; network: string; signer: TabSigner }): Promise<Uint8Array>;
+  /** Present only when the loaded kit exports it (feature detection). */
+  verifyTabCloseRequest?(state: AccountTabState, input: { network: string; signature: Uint8Array }): Promise<void>;
   /** Present only when the loaded kit exports it (feature detection, never a version check). */
   prepareEndTabBySeller?(
     rpc: TabsRpc,
@@ -589,7 +621,11 @@ export interface TabsKit extends Omit<AccountTabsKit, 'readTabBill' | 'signTabVo
 
 function adapt(kit: AccountTabsKit): TabsKit {
   const endBySeller = typeof kit.prepareEndTabBySeller === 'function' ? kit.prepareEndTabBySeller.bind(kit) : undefined;
+  const signClose = typeof kit.signTabCloseRequest === 'function' ? kit.signTabCloseRequest.bind(kit) : undefined;
+  const verifyClose = typeof kit.verifyTabCloseRequest === 'function' ? kit.verifyTabCloseRequest.bind(kit) : undefined;
   return {
+    ...(signClose ? { signTabCloseRequest: signClose } : {}),
+    ...(verifyClose ? { verifyTabCloseRequest: verifyClose } : {}),
     ...(endBySeller
       ? {
           prepareEndTabBySeller: (rpc: TabsRpc, input: Omit<PrepareEndTabBySellerInput, 'voucher'> & { voucher?: SignedVoucher }) => {

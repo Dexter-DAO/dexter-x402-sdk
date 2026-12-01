@@ -130,7 +130,7 @@ export type {
   TabTransactionPurpose,
 } from '../types';
 export { AccountTabsUnavailableError } from '../types';
-export { TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST, TAB_CHANNEL_HEADER } from '../tab';
+export { TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST, TAB_CHANNEL_HEADER, TAB_CLOSE_SIGNATURE_HEADER } from '../tab';
 
 // Discovery: standard x402 v2 challenge for voucher-less requests.
 // Compose BEFORE tabMiddleware.
