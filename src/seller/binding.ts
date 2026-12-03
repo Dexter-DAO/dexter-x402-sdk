@@ -7,7 +7,7 @@ import { SELLER_BINDING_VERSION } from './types';
 import type { KnownSeller, ScreenDecision, ScreenNotice, SellerBindingV1, SellerHistoryEntry, SignedSeller } from './types';
 
 /** Kept equal to package.json's version by a test. */
-export const SELLER_CHECKER = '@dexterai/x402@6.1.0/seller';
+export const SELLER_CHECKER = '@dexterai/x402@6.2.0/seller';
 export const SELLER_BINDING_MAX_BYTES = 8192;
 
 const noticeKey = (n: { rule: string; code: string; knownHost: string }) => `${n.rule}:${n.code}:${n.knownHost}`;
