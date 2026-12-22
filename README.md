@@ -221,5 +221,6 @@ Release maintainers can follow the [GitHub OIDC publishing workflow](./docs/rele
   <a href="https://x402.dexter.cash">Dexter Facilitator</a> ·
   <a href="https://dexter.cash/opendexter">OpenDexter Catalog</a> ·
   <a href="https://dexter.cash/sdk">Live Demo</a> ·
-  <a href="https://dexter.cash/onboard">Become a Seller</a>
+  <a href="https://dexter.cash/onboard">Become a Seller</a> ·
+  <a href="https://docs.dexter.cash">Documentation</a>
 </p>
