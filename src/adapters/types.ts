@@ -111,6 +111,12 @@ export interface SignedTransaction {
    * See {@link SettlementProbe} and {@link ChainAdapter.confirmSettlement}.
    */
   settlementProbe?: SettlementProbe;
+  /**
+   * True when `buildTransaction` has already moved the funds (Nano publishes
+   * its send block before returning the hash). The client must then never
+   * build a second payment for the same purchase, whatever the merchant does.
+   */
+  broadcast?: boolean;
 }
 
 /**

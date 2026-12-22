@@ -281,6 +281,7 @@ export class NanoAdapter implements ChainAdapter {
     return {
       serialized: JSON.stringify({ blockHash: hash, account: wallet.address }),
       signature: hash,
+      broadcast: true,
       settlementProbe: {
         kind: 'nano',
         blockHash: hash,

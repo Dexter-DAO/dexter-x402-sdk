@@ -120,3 +120,56 @@ describe('x402 client — Base USDC + nano:mainnet offer', () => {
       .rejects.toThrow(/No supported payment option with a connected wallet for: nano:mainnet/);
   });
 });
+
+describe('x402 client — a Nano payment is final once buildTransaction returns', () => {
+  it('does not pay again when the access pass purchase fails after the Nano send', async () => {
+    const fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const requestUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (new Headers(init?.headers).get('PAYMENT-SIGNATURE')) {
+        return new Response('{"error":"pass issuer down"}', { status: 500 });
+      }
+      expect(requestUrl.startsWith(url)).toBe(true);
+      return new Response('{}', { status: 402, headers: {
+        'PAYMENT-REQUIRED': encode({ x402Version: 2, resource: { url }, accepts: [nano] }),
+        'X-ACCESS-PASS-TIERS': encode({ tiers: [{ id: '1h', label: '1 hour', seconds: 3600, price: '0.01', priceAtomic: '10000' }] }),
+      } });
+    });
+    vi.stubGlobal('fetch', fetch);
+    const wallet = nanoWallet();
+
+    const err = await createX402Client({ adapters: adapters(), wallets: { nano: wallet }, accessPass: {} })
+      .fetch(url).catch((e) => e);
+
+    expect(err).toMatchObject({ code: 'access_pass_payment_not_redeemed' });
+    expect(err.details).toMatchObject({ signature: BLOCK_HASH, network: NANO_MAINNET });
+    expect(wallet.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('still sends the header when the challenge holds characters above U+00FF', async () => {
+    // The JSON text is ASCII (\uXXXX escapes), so atob() decodes it, but
+    // JSON.parse turns the escapes into characters btoa() cannot encode.
+    const escaped = (value: unknown) => JSON.stringify(value)
+      .replace(/[\u0080-￿]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
+    const resource = { url, description: '中文 search, 0.001 XNO' };
+    const paid: Record<string, unknown>[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      const payment = new Headers(init?.headers).get('PAYMENT-SIGNATURE');
+      if (payment) {
+        paid.push(JSON.parse(Buffer.from(payment, 'base64').toString('utf8')));
+        return new Response('{"result":"ok"}', { status: 200 });
+      }
+      return new Response('{}', { status: 402, headers: {
+        'PAYMENT-REQUIRED': Buffer.from(escaped({ x402Version: 2, resource, accepts: [nano] })).toString('base64'),
+      } });
+    }));
+    const wallet = nanoWallet();
+
+    const res = await createX402Client({ adapters: adapters(), wallets: { nano: wallet } }).fetch(url);
+
+    expect(res.status).toBe(200);
+    expect(wallet.send).toHaveBeenCalledTimes(1);
+    expect(paid).toHaveLength(1);
+    expect(paid[0].resource).toEqual(resource);
+    expect(paid[0].payload).toEqual({ blockHash: BLOCK_HASH, account: PAYER_NANO });
+  });
+});
