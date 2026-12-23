@@ -14,7 +14,6 @@ export default defineConfig({
     'batch-settlement/seller/index': 'src/batch-settlement/seller/index.ts',
     'tab/index': 'src/tab/index.ts',
     'tab/seller/index': 'src/tab/seller/index.ts',
-    'tab/adapters/solana/index': 'src/tab/adapters/solana/index.ts',
   },
   format: ['esm', 'cjs'],
   dts: true,
@@ -38,6 +37,9 @@ export default defineConfig({
     // x402 upstream (batch-settlement)
     '@x402/core',
     '@x402/evm',
+    // Dexter Account kit (optional peer, loaded lazily by the Tab entries)
+    '@dexterai/account',
+    '@dexterai/account/tabs',
   ],
   // The ads-types package is ESM-only. Bundle its one runtime constant so the
   // documented CommonJS server entrypoint remains require()-able.

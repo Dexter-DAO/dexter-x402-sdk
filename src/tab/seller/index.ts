@@ -1,35 +1,41 @@
 /**
- * @dexterai/x402/tab/seller — Express middleware + SSE helper for OTS tabs.
+ * @dexterai/x402/tab/seller: Express middleware + SSE helper for Account Tabs.
  *
- * The middleware verifies vouchers locally and injects a `SellerTab` onto
- * `req.tab` that the route handler drives. `openSse` is a convenience helper
- * that turns an Express response into an SSE meter.
+ * The middleware checks each voucher against its Tab on chain (through
+ * `@dexterai/account/tabs`, an optional peer), puts a `SellerTab` on
+ * `req.tab` for the route handler to drive, and bills on chain with the
+ * seller's own billing key. `openSse` turns an Express response into an SSE
+ * meter.
+ *
+ * One-time setup (outside this package): the seller's owner approves
+ * `prepareSellerTabSetup` from `@dexterai/account/tabs` once. It opens the
+ * receiving custody, sets the billing key, posts the amount-only price list
+ * and posts the standing offer whose address goes in `offer` below.
  *
  * @example
  * ```ts
  * import {
  *   FileChannelLedger,
+ *   tabChallengeMiddleware,
  *   tabMiddleware,
  *   openSse,
  *   requireTab,
  * } from '@dexterai/x402/tab/seller';
- * import { Connection } from '@solana/web3.js';
  *
- * const connection = new Connection(process.env.RPC!);
- * const ledgerDir = process.env.TAB_LEDGER_DIR;
- * const channelIdCutover = process.env.TAB_CHANNEL_ID_CUTOVER;
- * if (!ledgerDir) throw new Error('TAB_LEDGER_DIR must name persistent storage');
- * if (channelIdCutover !== 'legacy-case-aliases-migrated-or-empty') {
- *   throw new Error('prove the store empty or complete the documented alias migration first');
- * }
- * const ledger = new FileChannelLedger(ledgerDir, { channelIdCutover });
+ * const ledger = new FileChannelLedger(process.env.TAB_LEDGER_DIR!, {
+ *   channelIdCutover: 'legacy-case-aliases-migrated-or-empty',
+ * });
+ * const seller = { sellerPubkey: process.env.SELLER_PRINCIPAL!, offer: process.env.SELLER_OFFER! };
  * app.post('/inference',
+ *   tabChallengeMiddleware({ ...seller, network: 'solana:mainnet', perUnit: '0.00003' }),
  *   tabMiddleware({
- *     connection,
- *     sellerPubkey: process.env.SELLER_PUBKEY!,
+ *     ...seller,
+ *     rpc,            // a @solana/kit RPC
+ *     billingKey,     // the seller's billing key signer
+ *     feePayer,       // pays bill and close fees
+ *     send: createTabSender({ rpc, feePayer }), // from @dexterai/account/tabs
  *     perUnit: '0.00003',
  *     network: 'solana:mainnet',
- *     settle: 'on-close',
  *     ledger,
  *     ledgerSafetyMode: 'production-single-instance',
  *   }),
@@ -73,9 +79,9 @@ export type {
   ChannelLease,
   ChannelIdCutover,
   FileChannelLedgerOptions,
-  OnChainLedgerSnapshot,
 } from './channel-ledger';
 export {
+  CHANNEL_LEDGER_ENTRY_VERSION,
   ChannelLeaseLostError,
   InMemoryChannelLedger,
   FileChannelLedger,
@@ -110,19 +116,21 @@ export {
   FileVoucherStore,
 } from './voucher-store';
 
-// Verification primitives (exposed for sellers who want to do bespoke
-// flows outside the canned middleware).
-export {
-  parseRegistration,
-  verifyRegistrationOnChain,
-  verifyVoucherSignature,
-  enforceScope,
-  InvalidRegistrationError,
-  OnChainVerificationError,
-  InvalidVoucherSignatureError,
-  ScopeViolationError,
-  type ParsedRegistration,
-} from './verify';
+// Seller-side refusal raised by the meter.
+export { ScopeViolationError } from './verify';
+
+// Types sellers pass in (from @dexterai/account/tabs, declared in x402 until it ships).
+export type {
+  SignedVoucher,
+  VoucherPayload,
+  VoucherKeyStatus,
+  TabsRpc,
+  TabSigner,
+  TabTransactionSender,
+  TabTransactionPurpose,
+} from '../types';
+export { AccountTabsUnavailableError } from '../types';
+export { TAB_CLOSE_HEADER, TAB_CLOSE_REQUEST, TAB_CHANNEL_HEADER, TAB_CLOSE_SIGNATURE_HEADER } from '../tab';
 
 // Discovery: standard x402 v2 challenge for voucher-less requests.
 // Compose BEFORE tabMiddleware.

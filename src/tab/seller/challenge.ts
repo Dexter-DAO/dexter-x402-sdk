@@ -1,36 +1,47 @@
 /**
- * The discovery half of a tab seller: answer voucher-LESS requests with a
+ * The discovery half of a Tab seller: answer voucher-less requests with a
  * standard x402 v2 402 challenge advertising scheme 'tab', so a stranger's
- * agent can resolve the counterparty off the wire. Compose BEFORE
- * tabMiddleware:
+ * agent can resolve the seller and its standing offer off the wire. Compose
+ * BEFORE tabMiddleware:
  *
  *   app.get('/paid/x',
- *     tabChallengeMiddleware({ sellerPubkey, network, perUnit, facilitatorUrl }),
+ *     tabChallengeMiddleware({ sellerPubkey, offer, network, perUnit }),
  *     tabMiddleware({ ... }),
  *     handler);
  *
  * Requests carrying x-tab-voucher fall through to tabMiddleware untouched.
- * The challenge emits the CAIP-2 network form (x402 v2) — the SDK-internal
- * 'solana:mainnet' alias is NOT standard and buyers drop it.
+ * The tab entry carries the seller's principal as `payTo` and its standing
+ * offer address as `extra.offer`; everything else about the offer (price
+ * list, limits, life, fee, billing authority) the buyer reads from chain. No
+ * facilitator is consulted: a Tab has no facilitator step.
+ *
+ * The challenge emits the CAIP-2 network form (x402 v2); the SDK-internal
+ * 'solana:mainnet' alias is not standard and buyers drop it.
  */
 import type { RequestHandler } from 'express';
 import { PublicKey } from '@solana/web3.js';
 
-import { createX402Server, type X402Server } from '../../server/x402-server';
-import { SOLANA_MAINNET_NETWORK } from '../../constants';
+import { SOLANA_MAINNET_NETWORK, USDC_MINT } from '../../constants';
+import { encodeBase64Json } from '../../utils';
+import type { PaymentAccept, PaymentRequired } from '../../types';
 import { TAB_VOUCHER_HEADER } from './middleware';
-import { humanToAtomic } from '../tab';
+import { humanToAtomic, USDC_DECIMALS } from '../amounts';
+import {
+  HOSTED_TAB_ACCEPTANCE_RULE,
+  HOSTED_TAB_TERMS_VERSION,
+  HOSTED_TAB_VOUCHER_HEADER,
+} from '../hosted-terms';
 import type { HumanAmount, TabNetworkId } from '../types';
 
 export interface TabChallengeConfig {
-  /** Seller pubkey — advertised as the tab counterparty (payTo). */
+  /** The seller's principal, advertised as `payTo`. */
   sellerPubkey: string | PublicKey;
+  /** The seller's standing offer address, advertised as `extra.offer`. */
+  offer: string;
   /** Tab network id ('solana:mainnet'); mapped to CAIP-2 on the wire. */
   network: TabNetworkId;
-  /** Per-request price in human units; advertised as maxAmountRequired. */
+  /** Per-request price in human units; advertised as the amount. */
   perUnit: HumanAmount;
-  /** Facilitator base URL (the challenge embeds its feePayer extra). */
-  facilitatorUrl?: string;
   description?: string;
 }
 
@@ -38,52 +49,67 @@ const NETWORK_TO_CAIP2: Partial<Record<TabNetworkId, string>> = {
   'solana:mainnet': SOLANA_MAINNET_NETWORK,
 };
 
-export function tabChallengeMiddleware(config: TabChallengeConfig): RequestHandler {
+/** @internal Validated pieces of a tab entry, resolved once at construction. */
+export interface TabAcceptBasis {
+  caip2: string;
+  payTo: string;
+  offer: string;
+  amountAtomic: string;
+}
+
+/** @internal Resolve and validate a tab seller's challenge inputs. */
+export function resolveTabAcceptBasis(
+  name: string,
+  config: Pick<TabChallengeConfig, 'sellerPubkey' | 'offer' | 'network' | 'perUnit'>,
+): TabAcceptBasis {
   const caip2 = NETWORK_TO_CAIP2[config.network];
   if (!caip2) {
-    throw new Error(`tabChallengeMiddleware: unsupported network "${config.network}"`);
+    throw new Error(`${name}: unsupported network "${config.network}"`);
   }
   const payTo =
     typeof config.sellerPubkey === 'string'
       ? config.sellerPubkey
       : config.sellerPubkey.toBase58();
   new PublicKey(payTo); // validate at construction, not per request
+  new PublicKey(config.offer);
+  return { caip2, payTo, offer: config.offer, amountAtomic: humanToAtomic(config.perUnit) };
+}
 
-  // CHALLENGE-ONLY server: only buildRequirements/create402Response are
-  // wired. verify/settle are NOT served through this instance — voucher
-  // verification belongs to tabMiddleware, settlement to the facilitator's
-  // /tab/settle. (Its requirements cache is keyed by payTo, which is
-  // constant here; reusing this instance for verify/settle would read
-  // whichever resourceUrl was challenged last.)
-  const server: X402Server = createX402Server({
-    payTo,
-    network: caip2,
+/** @internal The tab entry of a 402. */
+export function buildTabAccept(basis: TabAcceptBasis): PaymentAccept {
+  return {
     scheme: 'tab',
-    facilitatorUrl: config.facilitatorUrl,
-  });
-  const amountAtomic = humanToAtomic(config.perUnit);
+    network: basis.caip2,
+    amount: basis.amountAtomic,
+    maxAmountRequired: basis.amountAtomic,
+    asset: USDC_MINT,
+    payTo: basis.payTo,
+    maxTimeoutSeconds: 60,
+    extra: {
+      offer: basis.offer,
+      decimals: USDC_DECIMALS,
+      voucherHeader: HOSTED_TAB_VOUCHER_HEADER,
+      termsVersion: HOSTED_TAB_TERMS_VERSION,
+      acceptanceRule: HOSTED_TAB_ACCEPTANCE_RULE,
+    },
+  };
+}
 
-  return async (req, res, next) => {
+export function tabChallengeMiddleware(config: TabChallengeConfig): RequestHandler {
+  const basis = resolveTabAcceptBasis('tabChallengeMiddleware', config);
+
+  return (req, res, next) => {
     if (req.headers[TAB_VOUCHER_HEADER]) return next();
-    try {
-      const resourceUrl = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
-      const requirements = await server.buildRequirements({
-        amountAtomic,
-        resourceUrl,
+    const requirements: PaymentRequired = {
+      x402Version: 2,
+      resource: {
+        url: `${req.protocol}://${req.get('host')}${req.originalUrl}`,
         description: config.description,
-      });
-      const r = server.create402Response(requirements);
-      res.set(r.headers).status(r.status).json(r.body);
-    } catch (err) {
-      // Almost always "facilitator unreachable" (the challenge embeds its
-      // feePayer extra, fetched once per process). That is a TRANSIENT
-      // seller-side condition — answer 503 + Retry-After so a discovering
-      // agent retries, instead of a 500 that reads as a hard failure.
-      const detail = (err as { message?: string })?.message ?? String(err);
-      res
-        .status(503)
-        .set({ 'Retry-After': '5' })
-        .json({ error: 'challenge_unavailable', detail });
-    }
+        mimeType: 'application/json',
+      },
+      accepts: [buildTabAccept(basis)],
+      error: 'Payment required',
+    };
+    res.set({ 'PAYMENT-REQUIRED': encodeBase64Json(requirements) }).status(402).json({});
   };
 }

@@ -4,6 +4,7 @@ import { resolveTabOffer } from '../resolve';
 const SELLER = 'GmaDrppjnZBxjBVgxiZJWFY7tXJVHTYUBVoBtmofpNNw'; // any valid base58 pubkey
 const CAIP2 = 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp';
 const USDC = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v';
+const OFFER = '4Nd1mY5K6kBpFNDdYWvvz4gG8hpHQNYJdEPGuoNFhq9b';
 
 function encode(obj: unknown): string {
   return Buffer.from(JSON.stringify(obj), 'utf8').toString('base64');
@@ -26,8 +27,8 @@ const tabAccept = {
   payTo: SELLER,
   maxTimeoutSeconds: 60,
   extra: {
+    offer: OFFER,
     voucherHeader: 'x-tab-voucher',
-    registrationEncoding: 'base64(188-byte sessionRegisterMessage)',
     termsVersion: 'dexter-tab-hosted-pay-before-delivery/v1',
     acceptanceRule: 'pay_before_delivery_seller_2xx',
   },
@@ -43,10 +44,8 @@ describe('resolveTabOffer', () => {
     expect(out.offer.payTo).toBe(SELLER);
     expect(out.offer.amountAtomic).toBe('10000');
     expect(out.offer.networkCaip2).toBe(CAIP2);
+    expect(out.offer.offer).toBe(OFFER);
     expect(out.offer.voucherHeader).toBe('x-tab-voucher');
-    expect(out.offer.registrationEncoding).toBe(
-      'base64(188-byte sessionRegisterMessage)',
-    );
     expect(out.offer.termsVersion).toBe(
       'dexter-tab-hosted-pay-before-delivery/v1',
     );
@@ -93,6 +92,23 @@ describe('resolveTabOffer', () => {
   it('errors when the tab payTo is not a valid pubkey', async () => {
     const out = await resolveTabOffer('http://s/paid', {}, fetchReturning(
       challenge402([{ ...tabAccept, payTo: 'not-a-pubkey' }]),
+    ));
+    expect(out.kind).toBe('error');
+  });
+
+  it('errors when the tab entry carries no standing offer (a pre-Account seller)', async () => {
+    const { offer: _omit, ...extra } = tabAccept.extra;
+    const out = await resolveTabOffer('http://s/paid', {}, fetchReturning(
+      challenge402([{ ...tabAccept, extra }]),
+    ));
+    expect(out.kind).toBe('error');
+    if (out.kind !== 'error') return;
+    expect(out.detail).toMatch(/standing offer/);
+  });
+
+  it('errors when extra.offer is not a valid address', async () => {
+    const out = await resolveTabOffer('http://s/paid', {}, fetchReturning(
+      challenge402([{ ...tabAccept, extra: { ...tabAccept.extra, offer: 'nope' } }]),
     ));
     expect(out.kind).toBe('error');
   });

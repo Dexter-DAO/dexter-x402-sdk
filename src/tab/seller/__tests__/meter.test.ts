@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { fakeVoucher, tabId } from './tab-ids';
 import { openSse } from '../meter';
 import { FileChannelLedger, InMemoryChannelLedger } from '../channel-ledger';
 import type { SellerTab } from '../types';
@@ -43,7 +44,10 @@ async function makeStubTab(
   return {
     channelId,
     network: 'solana:mainnet',
+    voucherKey: tabId(0x9),
     sessionPublicKey: new Uint8Array(32),
+    voucherKeyStatus: 'live',
+    billableUntil: 4_000_000_000,
     cumulative: () => signedCumulativeHuman,
     deliveredCumulative: () => atomicToHuman(deliveredBaselineAtomic),
     charge: async () => { throw new Error('tab.charge stub'); },
@@ -52,12 +56,7 @@ async function makeStubTab(
       await ledger.update(channelId, lease, (cur) => {
         const base = cur ? BigInt(cur.deliveredCumulativeAtomic) : 0n;
         return {
-          lastVoucher: cur?.lastVoucher ?? ({
-            payload: { channelId, cumulativeAmount: humanToAtomic(signedCumulativeHuman), sequenceNumber: 1 },
-            sessionPublicKey: new Uint8Array(32),
-            sessionRegistration: new Uint8Array(188),
-            sessionSignature: new Uint8Array(64),
-          } as any),
+          lastVoucher: cur?.lastVoucher ?? fakeVoucher(channelId, humanToAtomic(signedCumulativeHuman)),
           deliveredCumulativeAtomic: (base + (BigInt(incrementAtomic) > 0n ? BigInt(incrementAtomic) : 0n)).toString(),
         };
       });
@@ -66,7 +65,7 @@ async function makeStubTab(
 }
 
 describe('openSse delivered-ledger budget — no channel-reuse leak', () => {
-  const channelId = 'a'.repeat(64);
+  const channelId = tabId(0xa);
 
   it('first request budgets against the full signed cumulative (delivered baseline 0)', async () => {
     const ledger = new InMemoryChannelLedger();
@@ -149,7 +148,10 @@ describe('openSse delivered-ledger budget — no channel-reuse leak', () => {
       const tab: SellerTab = {
         channelId,
         network: 'solana:mainnet',
+        voucherKey: tabId(0x9),
         sessionPublicKey: new Uint8Array(32),
+        voucherKeyStatus: 'live',
+        billableUntil: 4_000_000_000,
         cumulative: () => '0.10',
         deliveredCumulative: () => '0',
         charge: async () => { throw new Error('unused'); },
@@ -184,7 +186,10 @@ describe('openSse delivered-ledger budget — no channel-reuse leak', () => {
     const tab: SellerTab = {
       channelId,
       network: 'solana:mainnet',
+      voucherKey: tabId(0x9),
       sessionPublicKey: new Uint8Array(32),
+      voucherKeyStatus: 'live',
+      billableUntil: 4_000_000_000,
       cumulative: () => '0.10',
       deliveredCumulative: () => '0',
       charge: async () => { throw new Error('unused'); },
@@ -217,7 +222,10 @@ describe('openSse delivered-ledger budget — no channel-reuse leak', () => {
     const tab: SellerTab = {
       channelId,
       network: 'solana:mainnet',
+      voucherKey: tabId(0x9),
       sessionPublicKey: new Uint8Array(32),
+      voucherKeyStatus: 'live',
+      billableUntil: 4_000_000_000,
       cumulative: () => '0.01',
       deliveredCumulative: () => '0',
       charge: async () => { throw new Error('unused'); },
@@ -238,16 +246,21 @@ describe('openSse delivered-ledger budget — no channel-reuse leak', () => {
 import { SellerTabImpl } from '../middleware';
 
 describe('SellerTabImpl delivered hooks', () => {
-  const channelId = 'd'.repeat(64);
+  const channelId = tabId(0xd);
 
   it('exposes the injected delivered baseline and persists via the recordDelivered closure', async () => {
     const ledger = new InMemoryChannelLedger();
     const recorded: string[] = [];
     const tab = new SellerTabImpl(
-      channelId,
-      'solana:mainnet',
-      BigInt(humanToAtomic('0.20')),         // signed cumulative
-      BigInt(humanToAtomic('0.05')),         // delivered baseline
+      {
+        channelId,
+        network: 'solana:mainnet',
+        voucherKey: tabId(0x9),
+        voucherKeyStatus: 'live',
+        billableUntil: 4_000_000_000,
+        cumulativeAtomic: BigInt(humanToAtomic('0.20')),       // signed cumulative
+        deliveredBaselineAtomic: BigInt(humanToAtomic('0.05')), // delivered baseline
+      },
       async (cumAtomic: string) => { recorded.push(cumAtomic); },
       async () => { throw new Error('tab.charge stub'); },
     );
@@ -256,5 +269,25 @@ describe('SellerTabImpl delivered hooks', () => {
     await tab.recordDelivered(humanToAtomic('0.12'));
     expect(recorded).toEqual([humanToAtomic('0.12')]);
     void ledger;
+  });
+
+  it('keeps sessionPublicKey as a deprecated alias returning the voucher key\'s bytes', () => {
+    const key = tabId(0x9);
+    const tab = new SellerTabImpl(
+      {
+        channelId,
+        network: 'solana:mainnet',
+        voucherKey: key,
+        voucherKeyStatus: 'live',
+        billableUntil: 4_000_000_000,
+        cumulativeAtomic: 1n,
+        deliveredBaselineAtomic: 0n,
+      },
+      async () => undefined,
+      async () => undefined,
+    );
+    expect(tab.voucherKey).toBe(key);
+    // The deprecated alias returns the voucher key's 32 public-key bytes.
+    expect(Array.from(tab.sessionPublicKey)).toEqual(Array.from(new Uint8Array(32).fill(9)));
   });
 });

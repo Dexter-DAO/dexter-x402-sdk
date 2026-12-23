@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Not for publish: waits on `@dexterai/account/tabs` and its public availability.
+
+### Changed (breaking, Tabs only)
+
+- `@dexterai/x402/tab` and `@dexterai/x402/tab/seller` run on the Dexter Account. A Tab is a ClaimsCore Running
+  Tab: the buyer's operator opens it with one commit under the seller's standing offer, the operator key signs
+  the vouchers, and the seller bills them on chain with its own billing key. No facilitator signs or sends any
+  Tab step. The kit, `@dexterai/account/tabs`, is loaded lazily; `src/tab/account-tabs.ts` declares the surface
+  used until the kit ships.
+- `@dexterai/account` (`>=0.1.0-next.0`) is a new optional peer dependency. `@dexterai/vault` is no longer a peer
+  or development dependency; nothing in the package imports it.
+- Buyer: `openTab` takes `account`, `rpc`, `numbers` (a durable order-number store, required) and `offer` in
+  place of `vault`, and a required `send: createTabSender({ rpc, feePayer })` from `@dexterai/account/tabs`; `funding`
+  defaults to `'own'`. `TabNeedsSetupError` (carrying the kit's steps), `TabOfferNotUsableError`,
+  `TabLimitExceededError` and `TabCloseDeferredError` are new. `close()` asks the seller over HTTP
+  (`x-tab-close: final-bill`) to send its final bill, or ends the Tab on chain once that can be sent after
+  expiry. The wire is specified in `docs/tab-scheme.md`.
+- Seller: `tabMiddleware` and `tabOrExactMiddleware` take `rpc`, `offer`, `billingKey`, `feePayer` and a
+  required `send: createTabSender({ rpc, feePayer })`. `lockCadence` drives on-chain bills: at the threshold as work is delivered and at each response's
+  end, never ending the Tab. A buyer's `x-tab-close` is always answered (the final bill, or `nothing_to_bill`);
+  `onClose` means "when the Tab is closed" and governs only a seller-initiated final bill (no such call yet).
+  The middleware never lets the unbilled amount pass the Tab's tail (`TabState.tail`; 0 means every voucher is
+  billed before delivery, which is every paid request on today's programs). `billBeforeDeliveryAtomic` (new,
+  default 0.10 USDC) is an extra before-delivery trigger; a failed before-delivery bill refuses the request with
+  `402 voucher_unbillable`. A close request is answered by the seller's end (`prepareEndTabBySeller`, ruling 8)
+  when the loaded kit exports it: it bills anything unbilled first, then ends the Tab. On a kit without it, a
+  close request with nothing unbilled gets no bill and the answer `{ closed: false, reason: 'nothing_to_bill',
+  endsAt }`. A buyer that signed nothing names its Tab in `x-tab-channel` and signs the
+  request with the Tab operator's key (`x-tab-close-signature`, ruling 9); a missing or invalid signature
+  answers `401 close_signature_invalid`. Once an ended Tab is `settled`, the middleware sends
+  its closes (no payer; the seller's fee payer pays only the fee).
+  `SellerTab.voucherKey` (an address), `voucherKeyStatus` and `billableUntil` are new; `sessionPublicKey` is a
+  deprecated alias returning the voucher key's bytes. A stopped voucher key, one past `billableUntil`, or a
+  stopping key above `billableUpToAmount` is refused. `tabChallengeMiddleware` takes `offer` and calls no
+  facilitator; the 402 tab entry carries the offer as `extra.offer`.
+- `SignedVoucher` carries `voucherKey` (an address) and `signature`; `VoucherPayload` adds `quantities`,
+  `notAfter` and `reference`. x402 keeps them in wire form (decimal strings, hex) and converts to the kit's
+  bigint voucher in one place. Channel ids are Tab addresses (base58). Channel ledger entries are version 2;
+  entries written by an earlier SDK are refused on read.
+- `TabTerms` (the 402 descriptor) is renamed `TabOfferTerms`, with `offer`, a Running Tab `settlement` and
+  `credit`. `TabTerms` remains as a deprecated alias.
+
+### Removed
+
+- `@dexterai/x402/tab/adapters/solana` (the Vault adapter, its lookup-table sender, the passkey helpers and the
+  FINAL V2 reservation verifier).
+- From `./tab`: `tabFromGrant`, `resumeTab`, `armTabOpen`, `DEFAULT_FACILITATOR_URL`, the session, message,
+  instruction and reservation exports, `VaultAdapter` and its option types, `HistoricalV1MigrationRequiredError`,
+  `SessionScopeExceededError`, `LiveSessionExistsError` and `HOSTED_TAB_REGISTRATION_ENCODING`.
+- From `./tab/seller`: `parseRegistration`, `verifyRegistrationOnChain`, `verifyVoucherSignature`,
+  `enforceScope`, `InvalidRegistrationError`, `OnChainVerificationError`, `InvalidVoucherSignatureError`,
+  `OnChainLedgerSnapshot`, and the `settle` and `connection` options.
+
 ## [6.2.0] - 2026-12-01
 
 ### Added
