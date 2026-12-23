@@ -30,7 +30,7 @@
  * ```
  */
 
-import type { ChainAdapter, WalletSet, SettlementProbe } from '../adapters/types';
+import type { ChainAdapter, WalletSet, SettlementProbe, PaymentFamily } from '../adapters/types';
 import type {
   PaymentRequired,
   PaymentAccept,
@@ -92,7 +92,7 @@ async function normalizeRequestInput(
 
   return [req.url, merged];
 }
-import { getChainDisplayName as canonicalGetChainDisplayName } from '../utils';
+import { getChainDisplayName as canonicalGetChainDisplayName, encodeBase64Json } from '../utils';
 
 // WeakMap keyed on the response so we don't mutate the Response object.
 const receiptStore = new WeakMap<Response, PaymentReceipt>();
@@ -341,6 +341,38 @@ export interface X402Client {
   fetch(input: string | URL | Request, init?: RequestInit): Promise<Response>;
 }
 
+/** The {@link WalletSet} entry each payment family signs with. */
+const WALLET_KEYS: Record<PaymentFamily, keyof WalletSet> = {
+  svm: 'solana',
+  evm: 'evm',
+  nano: 'nano',
+};
+
+/**
+ * Payment family of an adapter. The built-in Solana and EVM adapters are
+ * recognised by name; other adapters declare `family`. Undefined means the
+ * client has no wallet for this adapter.
+ */
+function adapterFamily(adapter: ChainAdapter): PaymentFamily | undefined {
+  if (adapter.family) return adapter.family;
+  if (adapter.name === 'Solana') return 'svm';
+  if (adapter.name === 'EVM') return 'evm';
+  return undefined;
+}
+
+/**
+ * PAYMENT-SIGNATURE payload for a signed transaction.
+ * EVM and Nano serialize the payload object itself (authorization + signature,
+ * or the published block hash); Solana sends payload.transaction (base64 tx).
+ */
+function paymentPayload(adapter: ChainAdapter, serialized: string): Record<string, unknown> {
+  const family = adapterFamily(adapter);
+  if (family === 'evm' || family === 'nano') {
+    return JSON.parse(serialized);
+  }
+  return { transaction: serialized };
+}
+
 /**
  * Result of finding a payment option
  */
@@ -482,16 +514,11 @@ export function createX402Client(config: X402ClientConfig): X402Client {
       // money the seller's scheme handler cannot credit.
       const adapter = adapters.find(a => a.canHandle(accept.network));
       if (!adapter) continue;
-      const family = adapter.name === 'Solana' ? 'svm' : 'evm';
-      if (exactPaymentCapabilityError(accept, family)) continue;
+      const family = adapterFamily(adapter);
+      if (!family || exactPaymentCapabilityError(accept, family)) continue;
 
       // Find the right wallet for this adapter
-      let wallet: unknown;
-      if (adapter.name === 'Solana') {
-        wallet = wallets.solana;
-      } else if (adapter.name === 'EVM') {
-        wallet = wallets.evm;
-      }
+      const wallet: unknown = wallets[WALLET_KEYS[family]];
 
       if (wallet && adapter.isConnected(wallet)) {
         candidates.push({ accept, adapter, wallet });
@@ -622,12 +649,7 @@ export function createX402Client(config: X402ClientConfig): X402Client {
     const signedTx = await adapter.buildTransaction(accept, wallet, rpcUrl);
 
     // Build PAYMENT-SIGNATURE
-    let payload: Record<string, unknown>;
-    if (adapter.name === 'EVM') {
-      payload = JSON.parse(signedTx.serialized);
-    } else {
-      payload = { transaction: signedTx.serialized };
-    }
+    const payload = paymentPayload(adapter, signedTx.serialized);
 
     const originalUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
     let resolvedResource: unknown = requirements.resource;
@@ -658,21 +680,37 @@ export function createX402Client(config: X402ClientConfig): X402Client {
       paymentSignature.extensions = signedTx.extensions;
     }
 
-    const paymentSignatureHeader = btoa(JSON.stringify(paymentSignature));
+    const paymentSignatureHeader = encodePaymentSignatureHeader(paymentSignature);
+
+    // Once the funds have moved (Nano publishes the send in buildTransaction),
+    // falling back to per-request payment would pay a second time. Report the
+    // broadcast payment instead, with what the caller needs to claim it.
+    const notRedeemed = (reason: string) => new X402Error(
+      'access_pass_payment_not_redeemed',
+      `Access pass payment was broadcast (${signedTx.signature ?? 'unknown hash'}) but the pass was not issued: ${reason}. Not paying again.`,
+      { network: accept.network, signature: signedTx.signature, settlementProbe: signedTx.settlementProbe },
+    );
 
     // Make payment request to purchase the pass (must be POST)
-    const passResponse = await customFetch(passUrl, {
-      ...init,
-      method: 'POST',
-      headers: {
-        ...(init?.headers || {}),
-        'Content-Type': 'application/json',
-        'PAYMENT-SIGNATURE': paymentSignatureHeader,
-      },
-    });
+    let passResponse: Response;
+    try {
+      passResponse = await customFetch(passUrl, {
+        ...init,
+        method: 'POST',
+        headers: {
+          ...(init?.headers || {}),
+          'Content-Type': 'application/json',
+          'PAYMENT-SIGNATURE': paymentSignatureHeader,
+        },
+      });
+    } catch (err) {
+      if (signedTx.broadcast) throw notRedeemed(err instanceof Error ? err.message : String(err));
+      throw err;
+    }
 
     if (!passResponse.ok) {
       log('Pass purchase failed:', passResponse.status);
+      if (signedTx.broadcast) throw notRedeemed(`HTTP ${passResponse.status}`);
       return null; // Fall back to per-request payment
     }
 
@@ -745,6 +783,8 @@ export function createX402Client(config: X402ClientConfig): X402Client {
         const passResponse = await purchaseAccessPass(input, init, response, passInfo, url);
         if (passResponse) return passResponse;
       } catch (e) {
+        // A broadcast payment must never be followed by a second one.
+        if (e instanceof X402Error && e.code === 'access_pass_payment_not_redeemed') throw e;
         log('Access pass purchase failed, falling back to per-request payment:', e);
       }
     }
@@ -859,16 +899,7 @@ export function createX402Client(config: X402ClientConfig): X402Client {
     log('Transaction signed');
 
     // Build PAYMENT-SIGNATURE payload
-    // Solana uses payload.transaction (base64 serialized tx)
-    // EVM uses payload directly (authorization + signature object)
-    let payload: Record<string, unknown>;
-    if (adapter.name === 'EVM') {
-      // EVM: payload is the authorization + signature object
-      payload = JSON.parse(signedTx.serialized);
-    } else {
-      // Solana: payload.transaction is the base64 tx
-      payload = { transaction: signedTx.serialized };
-    }
+    const payload = paymentPayload(adapter, signedTx.serialized);
 
     // Resolve relative resource URLs to absolute URLs
     // Sellers may return path-only resources like "/api/foo" in their 402 response.
@@ -913,7 +944,7 @@ export function createX402Client(config: X402ClientConfig): X402Client {
       paymentSignature.extensions = signedTx.extensions;
     }
 
-    const paymentSignatureHeader = btoa(JSON.stringify(paymentSignature));
+    const paymentSignatureHeader = encodePaymentSignatureHeader(paymentSignature);
 
     // Signal that the payment authorization is about to leave our hands. Past
     // this point a timeout can no longer be read as "no money moved" — the
@@ -970,6 +1001,22 @@ export function createX402Client(config: X402ClientConfig): X402Client {
   return {
     fetch: x402Fetch,
   };
+}
+
+/**
+ * Encode a PAYMENT-SIGNATURE header. `btoa` keeps the exact bytes of a
+ * challenge decoded with `atob`, but throws on a character above U+00FF,
+ * which a `\uXXXX` escape in the challenge JSON produces. The UTF-8
+ * fallback cannot throw, so a payment that has already been broadcast (Nano)
+ * always reaches the merchant.
+ */
+function encodePaymentSignatureHeader(paymentSignature: Record<string, unknown>): string {
+  const json = JSON.stringify(paymentSignature);
+  try {
+    return btoa(json);
+  } catch {
+    return encodeBase64Json(paymentSignature);
+  }
 }
 
 // Re-export types for convenience

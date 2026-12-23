@@ -330,7 +330,8 @@ export type X402ErrorCode =
   | 'access_pass_expired'
   | 'access_pass_invalid'
   | 'access_pass_tier_not_found'
-  | 'access_pass_exceeds_max_spend';
+  | 'access_pass_exceeds_max_spend'
+  | 'access_pass_payment_not_redeemed';
 
 /**
  * Custom error class for x402 operations
