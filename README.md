@@ -5,11 +5,11 @@
 <h1 align="center">@dexterai/x402</h1>
 
 <p align="center">
-  <strong>Build the financial operations of an agent-run business.</strong>
+  <strong>Take and make x402 payments, and run supplier Tabs with a spending cap.</strong>
 </p>
 
 <p align="center">
-  Let a business sell its work, buy services from other businesses, and authorize agents to spend through its account. Supplier Tabs support recurring commerce, with spending authority and payment obligations attached to the business.
+  A TypeScript SDK for selling work, paying suppliers and buying services over x402, inside limits the account owner sets. Supplier Tabs cover recurring purchases, with the spending authority and the payment obligation attached to the buyer's account.
 </p>
 
 <p align="center">
@@ -20,16 +20,16 @@
 </p>
 
 <p align="center">
-  <a href="https://dexter.cash/sdk"><strong>Try it with real payments →</strong></a>
+  <a href="https://dexter.cash/sdk"><strong>Try it with real payments</strong></a>
 </p>
 
 ---
 
 ## Businesses buying from businesses
 
-A business can sell research, software or creative work while buying the data, inference and compute needed to produce it. Its agents need authority to transact, its suppliers need commitments they can collect, and its owner needs control over the business's money and the value it creates.
+A business can sell research, software or creative work while buying the data, inference and compute needed to produce it. The people and agents acting for it need authority to transact, its suppliers need commitments they can collect, and its owner needs control over the business's money and the value it creates.
 
-Dexter is building the operating and financial system for those businesses: self-custodial accounts, supplier relationships, productive financing and defined economic rights. Each business retains its assets and customer relationships, along with the knowledge and financial history created by its work.
+Dexter is the first to split the account from the key. A [Dexter Account](https://dexter.cash) keeps one address, its balance and its open commitments while the keys, people and software that operate it are replaced, so a supplier can still collect on an accepted order after the buyer changes its agent. The current Account programs run on Solana devnet, with test records in [dexter-article-evidence](https://github.com/Dexter-DAO/dexter-article-evidence). Tabs in this package settle through the earlier Vault program on Solana mainnet.
 
 This SDK provides HTTP and MCP payments, supplier Tabs, seller middleware and client integrations. [OpenDexter](https://github.com/Dexter-DAO/opendexter-ide) connects agents to service discovery and commerce; [Connect](https://github.com/Dexter-DAO/dexter-connect) brings identity and owner-granted authority into applications. Existing businesses and independent agent runtimes can participate through these interfaces.
 
@@ -37,7 +37,7 @@ This SDK provides HTTP and MCP payments, supplier Tabs, seller middleware and cl
 
 ## Supplier Tabs
 
-A Tab gives an agent continuing purchasing authority with a named supplier under an owner-approved limit. The supplier meters work as it is delivered, and the buyer's account carries the resulting payment obligation. This supports recurring inference, data services and work supplied by other agent-run businesses.
+A Tab gives an agent continuing purchasing authority with a named supplier under an owner-approved limit. The supplier meters work as it is delivered, and the buyer's account carries the resulting payment obligation. This supports recurring inference, data services and work supplied by other businesses.
 
 The owner approves the seller, session limits and expiry. The agent signs vouchers within that grant. Buyer funds stay in their own wallet until settlement, with the Vault's reservation rules protecting outstanding obligations. The implementation and transaction checks are described under [Authorization and settlement](#authorization-and-settlement).
 
@@ -69,14 +69,14 @@ const { result, tab } = await payUrlWithTab(
 await tab?.close();                              // one on-chain settle pays the seller for everything
 ```
 
-That's the whole loop: one tap to open, unlimited calls under the cap, one settle to close. The seller's address comes off the wire from the URL's own `402` challenge — never from your code. The `vault` is built once from your passkey-rooted wallet; see [Setup](#setup). The reservation route belongs in your authenticated backend: it returns a voucher-bound receipt once the exact Solana transaction is confirmed. Buyer and seller each independently verify that transaction, its Dexter-authority-signed voucher-binding Memo, and coherent Vault/SessionAccount state anchored at the transaction slot. Processed-only evidence is rejected; finalized evidence is accepted when already present, but paid requests do not wait for finalization. Session close/revoke remains the finalized terminal step.
+That's the whole loop: one tap to open, unlimited calls under the cap, one settle to close. The seller's address comes off the wire from the URL's own `402` challenge, never from your code. The `vault` is built once from your passkey-rooted wallet; see [Setup](#setup). The reservation route belongs in your authenticated backend: it returns a voucher-bound receipt once the exact Solana transaction is confirmed. Buyer and seller each independently verify that transaction, its Dexter-authority-signed voucher-binding Memo, and coherent Vault/SessionAccount state anchored at the transaction slot. Processed-only evidence is rejected; finalized evidence is accepted when already present, but paid requests do not wait for finalization. Session close/revoke remains the finalized terminal step.
 
 ---
 
 
 ## Setup
 
-Install the SDK alongside `@dexterai/vault` — it's a peer dependency, so your app and the tab adapter share one vault instance:
+Install the SDK alongside `@dexterai/vault`, a peer dependency, so your app and the tab adapter share one vault instance:
 
 ```bash
 npm install @dexterai/x402 @dexterai/vault
@@ -96,7 +96,7 @@ const vault = createSolanaVaultAdapter({
 });
 ```
 
-That `vault` drives [the tab loop above](#supplier-tabs). To inspect a seller's price before you spend, `resolveTabTerms(url)` reads the terms without paying — for consent screens, directories, or an agent that plans ahead.
+That `vault` drives [the tab loop above](#supplier-tabs). To inspect a seller's price before you spend, `resolveTabTerms(url)` reads the terms without paying, for consent screens, directories, or an agent that plans ahead.
 
 ---
 
@@ -135,7 +135,7 @@ app.get('/paid/tick',
     const meter = openSse(res, { tab: requireTab(req), perUnit: '0.01' });  // tab caller
     await meter.charge(1);                  // demand a fresh voucher; throws if the cap is exceeded
     meter.send(JSON.stringify({ data: '...' }));
-    await meter.end();                      // always await — closes the metered response
+    await meter.end();                      // always await; this closes the metered response
   });
 ```
 
@@ -164,14 +164,14 @@ The screen is hosted for a structural reason, not a stylistic one: the vault's p
 
 ## Also in this package
 
-Tabs are the headline. The same install carries the rest of the x402 surface — each documented in full in [REFERENCE.md](./REFERENCE.md).
+The same install carries the rest of the x402 surface, documented in full in [REFERENCE.md](./REFERENCE.md).
 
 Paid MCP tools use the `@dexterai/x402/mcp` entrypoint. The [MCP guide](./docs/mcp.md) covers the seller adapter, durable storage contract, and buyer dispatch with complete result preservation.
 
-- **One-shot payments** — a single discrete purchase over HTTP `402`, USDC on Solana and the major EVM chains. `payAndFetch` (client), `x402Middleware` (server), `useX402Payment` (React).
-- **Batch settlement (EVM)** — prepay an escrow once, make many paid calls with off-chain vouchers, settle in a handful of transactions to amortize gas. `openBatchChannel`.
-- **Discovery** — make any protected route findable by capability through the x402 bazaar spec. `bazaarExtension()`.
-- **Sponsored access & auto-listing** — endpoints paid through Dexter's facilitator are auto-discovered, named, quality-tested, and surfaced in `x402_search` across MCP clients, with no registration step.
+- **One-shot payments:** a single discrete purchase over HTTP `402`, USDC on Solana and the major EVM chains. `payAndFetch` (client), `x402Middleware` (server), `useX402Payment` (React).
+- **Batch settlement (EVM):** prepay an escrow once, make many paid calls with off-chain vouchers, settle in a handful of transactions to amortize gas. `openBatchChannel`.
+- **Discovery:** make any protected route findable by capability through the x402 bazaar spec. `bazaarExtension()`.
+- **Sponsored access and auto-listing:** endpoints paid through Dexter's facilitator are auto-discovered, named, quality-tested, and surfaced in `x402_search` across MCP clients, with no registration step.
 
 ---
 
@@ -211,9 +211,9 @@ The Vault program source and threat model are maintained in a private repository
 
 Release maintainers can follow the [GitHub OIDC publishing workflow](./docs/releases.md).
 
-- **[REFERENCE.md](./REFERENCE.md)** — every export, option table, and example: tabs, one-shot, batch settlement, discovery.
-- **Upgrading?** v6 requires `@dexterai/vault@^0.44.0`, requires voucher-bound V2 reservation receipts, and uses exact-state V3 revocation. Migration from v5/v4/v3: [REFERENCE.md](./REFERENCE.md#migration).
-- **License** — MIT, see [LICENSE](./LICENSE).
+- **[REFERENCE.md](./REFERENCE.md)** lists every export, option table and example for tabs, one-shot payments, batch settlement and discovery.
+- **Upgrading?** v6 requires `@dexterai/vault@^0.44.3`, requires voucher-bound V2 reservation receipts, and uses exact-state V3 revocation. Migration from v5/v4/v3: [REFERENCE.md](./REFERENCE.md#migration).
+- **License:** MIT, see [LICENSE](./LICENSE).
 
 ---
 
